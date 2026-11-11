@@ -656,6 +656,10 @@ def _character_tick_is_player_relevant(character, nation_db):
 
 
 def tick(form_data):
+    # Cleared up front, not just populated later — if THIS run fails before
+    # ever reaching the pre-commit snapshot point, _run_tick_guarded must
+    # not fall back to a stale snapshot left over from a previous run.
+    _pending_tick_summary_snapshot.clear()
     if "run_Backup Database" in form_data:
         success, message = backup_database()
         if not success:
@@ -1280,6 +1284,12 @@ def tick(form_data):
         _save_tick_summary_files(player_tick_summary, full_tick_summary, player_tick_summary_sections)
     except Exception as e:
         print(f"[tick] pre-commit tick-summary safety snapshot failed: {e}")
+    _pending_tick_summary_snapshot.clear()
+    _pending_tick_summary_snapshot.update({
+        "player_tick_summary": player_tick_summary,
+        "full_tick_summary": full_tick_summary,
+        "player_tick_summary_sections": player_tick_summary_sections,
+    })
 
     current_session = _commit_pending_changes(pending)
 
@@ -1369,6 +1379,15 @@ def _log_tick_step(label):
 # of how often it's called — see its docstring for why this matters.
 _TICK_ITEM_PROGRESS_INTERVAL_SECONDS = 10
 _last_item_progress_write = {"t": 0.0}
+
+# The current tick run's fully-computed summary, stashed here right before
+# the commit phase (see tick()/era_tick()) so _run_tick_guarded's except
+# block can still report the REAL tick narrative — not just a bare error —
+# if a later step (tile writes, archiving, snapshotting, Discord posting)
+# fails after the compute+commit phases already fully succeeded. Cleared
+# at the start of every tick run so a run that fails BEFORE reaching that
+# point never reports a stale summary left over from a previous run.
+_pending_tick_summary_snapshot = {}
 
 
 def _log_tick_item_progress(index, total, label, force=False):
@@ -1471,17 +1490,38 @@ def _run_tick_guarded(target, form_data, label):
     out — success or failure — this also turns on the revert-warning
     banner (_enable_revert_warning_after_tick), since a tick just having
     run is exactly when an admin is most likely to want one."""
+    # Step labels reached only once _commit_pending_changes has already
+    # returned — i.e. the ENTIRE compute+commit phase fully succeeded and
+    # every queued change really is live, regardless of what fails next.
+    # Used below to stop a post-commit-phase failure (tile writes,
+    # archiving, snapshotting, Discord posting) from being misreported as
+    # "fully rolled back", which used to be the blanket default for
+    # anything that wasn't a TickPartialCommitError — true for a failure
+    # during or before the commit phase, false for one after it.
+    _POST_COMMIT_STEP_LABELS = {
+        "Committing Tile Writes", "Archiving Old Changes",
+        "Snapshotting Hex Map", "Region Renaissance Check", "Giving Tick Summary",
+    }
     _tick_heartbeat_start(label)
     try:
         target(form_data)
     except Exception as e:
         import traceback
+        tick_status = mongo.db.tick_status.find_one({"_id": "current"}) or {}
+        changes_were_applied = tick_status.get("current_step") in _POST_COMMIT_STEP_LABELS
         if isinstance(e, TickPartialCommitError):
             error_text = (
                 f"{label} FAILED partway through committing — "
                 f"{e.chunks_committed} chunk(s) totalling {e.items_committed} "
                 f"item(s) were already applied and were NOT rolled back "
                 f"before the failure below.\n\nError: {e.original}\n\n{traceback.format_exc()}"
+            )
+        elif changes_were_applied:
+            error_text = (
+                f"{label}'s changes were fully computed and applied — nothing was "
+                f"rolled back — but it then FAILED during \"{tick_status.get('current_step')}\", "
+                f"a post-processing step (not game data), before finishing.\n\n"
+                f"Error: {e}\n\n{traceback.format_exc()}"
             )
         else:
             error_text = (
@@ -1492,7 +1532,21 @@ def _run_tick_guarded(target, form_data, label):
         _tick_heartbeat_end("failed")
         _enable_revert_warning_after_tick()
         try:
-            give_tick_summary(error_text, error_text)
+            if changes_were_applied and _pending_tick_summary_snapshot:
+                # The real tick narrative was already fully computed (and
+                # applied) by the time this failed — report that, not just
+                # the bare error, so admins/players still see what actually
+                # happened this session instead of losing it to a
+                # post-processing failure that has nothing to do with it.
+                snapshot = _pending_tick_summary_snapshot
+                note = f"\n\n⚠ {error_text}"
+                give_tick_summary(
+                    snapshot["player_tick_summary"] + note,
+                    snapshot["full_tick_summary"] + note,
+                    snapshot["player_tick_summary_sections"],
+                )
+            else:
+                give_tick_summary(error_text, error_text)
         except Exception:
             pass
     else:
@@ -5137,6 +5191,8 @@ def _dispatch(tick_function, pending, *args, pending_tiles=None, flee_events=Non
 
 def era_tick(form_data):
     full_tick_summary = ""
+    # See tick()'s matching comment on the module-level snapshot.
+    _pending_tick_summary_snapshot.clear()
 
     if "run_Backup Database" in form_data:
         success, message = backup_database()
@@ -5229,6 +5285,11 @@ def era_tick(form_data):
             full_tick_summary += _dispatch(fn, pending)
 
     # ── Commit phase — see tick()'s matching comment. ──────────────────────
+    _pending_tick_summary_snapshot.update({
+        "player_tick_summary": full_tick_summary,
+        "full_tick_summary": full_tick_summary,
+        "player_tick_summary_sections": None,
+    })
     current_session = _commit_pending_changes(pending)
 
     if "run_Snapshot Hex Map" in form_data:

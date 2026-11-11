@@ -70,9 +70,16 @@ def archive_old_changes(current_session):
 
     cutoff = current_session - ARCHIVE_AFTER_N_SESSIONS
     _set_archive_progress("reading backlog from MongoDB")
+    # allow_disk_use: a backlog grown large enough (e.g. from prior ticks
+    # failing to fully archive it) can make this sort exceed MongoDB's
+    # 32MB in-memory sort limit outright (QueryExceededMemoryLimitNoDiskUseAllowed)
+    # rather than just running slowly — a real production failure, not a
+    # hypothetical one. The session_number index above (see
+    # app_core.ensure_mongo_indexes) should make this unnecessary once
+    # built, but costs nothing when the index already covers the sort.
     docs = list(mongo.db.changes.find(
         {"status": {"$ne": "Pending"}, "session_number": {"$lt": cutoff}}
-    ).sort("session_number", 1).limit(_ARCHIVE_MAX_DOCS_PER_RUN))
+    ).sort("session_number", 1).limit(_ARCHIVE_MAX_DOCS_PER_RUN).allow_disk_use(True))
     if not docs:
         return "No changes to archive."
 

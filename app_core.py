@@ -247,7 +247,16 @@ def ensure_mongo_indexes():
         "hex_map_history": [[("session", ASCENDING)]],
         "district_defs":       [[("key", ASCENDING)], [("category", ASCENDING), ("tier", ASCENDING)]],
         "district_categories": [[("key", ASCENDING)]],
-        "changes": [[("last_modified_time", DESCENDING), ("time_requested", DESCENDING)]],
+        "changes": [
+            [("last_modified_time", DESCENDING), ("time_requested", DESCENDING)],
+            # Backs archive_helpers.archive_old_changes's
+            # {"session_number": {"$lt": cutoff}} filter + its sort on the
+            # same field — without this, that sort has to run in-memory
+            # over the whole matching backlog, which hit MongoDB's 32MB
+            # in-memory sort limit outright once the backlog grew past a
+            # few prior ticks failing to fully archive it.
+            [("session_number", ASCENDING)],
+        ],
         "mrp_defs": [[("key", ASCENDING)]],
     }
 
