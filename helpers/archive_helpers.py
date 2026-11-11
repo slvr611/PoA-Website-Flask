@@ -17,6 +17,41 @@ from app_core import mongo, upload_to_s3
 # storage/backup-speed tradeoff, not a data-loss one.
 ARCHIVE_AFTER_N_SESSIONS = 5
 
+# Caps how many documents a single archive_old_changes call will export,
+# oldest-eligible-session first. Without this, a backlog that's grown
+# large (e.g. from several prior ticks failing to reach/complete this step
+# — exactly what happened leading up to this) makes one run's export file
+# arbitrarily large, which in turn makes the S3 upload arbitrarily slow —
+# indistinguishable from a true hang on a heartbeat with no progress
+# logging inside this function. Same bounded-cost-per-run idea as
+# tick_helpers.py's _COMMIT_CHUNK_SIZE: any backlog bigger than this just
+# takes a few more ticks to fully clear, instead of one tick paying for
+# all of it (and risking never finishing at all).
+_ARCHIVE_MAX_DOCS_PER_RUN = 2000
+
+
+def _set_archive_progress(label):
+    """Best-effort heartbeat update so a hang inside this function shows
+    which sub-step it's actually in (read / write / upload / delete)
+    instead of leaving tick_status stuck on the bare "Archiving Old
+    Changes" step with no further detail — the exact blind spot that made
+    this function indistinguishable from "just slow" vs. "truly hung" when
+    it was first instrumented only from the outside. Mirrors
+    tick_helpers.py's _log_tick_item_progress fields directly rather than
+    importing it, to avoid a circular import (tick_helpers imports this
+    module)."""
+    try:
+        mongo.db.tick_status.update_one(
+            {"_id": "current"},
+            {"$set": {
+                "current_item_label": label,
+                "current_item_updated_at": datetime.now(timezone.utc),
+            }},
+            upsert=True,
+        )
+    except Exception:
+        pass
+
 
 def archive_old_changes(current_session):
     """Export old non-pending changes to S3 then delete them from MongoDB.
@@ -34,9 +69,10 @@ def archive_old_changes(current_session):
     )
 
     cutoff = current_session - ARCHIVE_AFTER_N_SESSIONS
+    _set_archive_progress("reading backlog from MongoDB")
     docs = list(mongo.db.changes.find(
         {"status": {"$ne": "Pending"}, "session_number": {"$lt": cutoff}}
-    ))
+    ).sort("session_number", 1).limit(_ARCHIVE_MAX_DOCS_PER_RUN))
     if not docs:
         return "No changes to archive."
 
@@ -49,10 +85,12 @@ def archive_old_changes(current_session):
     # represent every character an archived change might contain and
     # raises UnicodeEncodeError (see the same fix in tick_helpers.py's
     # give_tick_summary).
+    _set_archive_progress(f"writing {len(docs)} changes to a local file")
     with open(tmp_path, 'w', encoding='utf-8') as f:
         f.write(json_util.dumps(docs, indent=2))
 
     s3_key = f"backups/{filename}"
+    _set_archive_progress(f"uploading {len(docs)} changes to S3")
     success, message = upload_to_s3(tmp_path, s3_key)
     os.remove(tmp_path)
 
@@ -60,6 +98,7 @@ def archive_old_changes(current_session):
         return f"Archive upload failed ({message}). Changes NOT deleted."
 
     ids = [d["_id"] for d in docs]
+    _set_archive_progress(f"deleting {len(docs)} archived changes from MongoDB")
     mongo.db.changes.delete_many({"_id": {"$in": ids}})
 
     return f"Archived {len(docs)} changes to S3: {s3_key}"

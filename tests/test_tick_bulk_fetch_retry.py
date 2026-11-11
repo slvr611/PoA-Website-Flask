@@ -36,7 +36,10 @@ class TestTickNationsBulkFetchRetriesOnTransientFailure:
         fake_nation_db = MagicMock(find=find_mock)
         fake_mongo = MagicMock()
         fake_mongo.db.__getitem__.return_value.find_one.return_value = None
-        fake_mongo.db.changes.find.return_value = []  # archive_old_changes: nothing to archive
+        # archive_old_changes: nothing to archive. A plain [] won't do here
+        # since archive_old_changes chains .sort().limit() off find()'s
+        # result (a real pymongo cursor supports that; a bare list doesn't).
+        fake_mongo.db.changes.find.return_value.sort.return_value.limit.return_value = []
 
         original_nations_db = category_data["nations"]["database"]
         category_data["nations"]["database"] = fake_nation_db
