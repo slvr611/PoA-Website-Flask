@@ -684,8 +684,14 @@ def send_backup_email(attachment_path, db_name, timestamp):
             part.add_header('Content-Disposition', f'attachment; filename="{os.path.basename(attachment_path)}"')
             msg.attach(part)
         
-        # Send the email
-        with smtplib.SMTP(smtp_server, smtp_port) as server:
+        # Send the email. Without an explicit timeout this call can block
+        # forever on a stalled connection -- and since backup/restore and
+        # every tick run this from a detached background thread (not an
+        # HTTP request), gunicorn's --timeout never kicks in to kill it,
+        # so a stuck SMTP handshake pins that thread's memory (including
+        # the whole zip attachment already read into `msg`) until the dyno
+        # is manually restarted.
+        with smtplib.SMTP(smtp_server, smtp_port, timeout=30) as server:
             server.starttls()
             server.login(email_from, email_password)
             server.send_message(msg)
