@@ -557,7 +557,7 @@
 		"tier": 1,
 		"type": "negative",
 		"modifiers": {
-			"unit_recruitment_discount": -0.10
+			"nation_unit_recruitment_discount": -0.10
 		}
 	},
 	"the_amateur": {
@@ -565,7 +565,7 @@
 		"tier": 2,
 		"type": "negative",
 		"modifiers": {
-			"unit_recruitment_discount": -0.15
+			"nation_unit_recruitment_discount": -0.15
 		}
 	},
 	"the_incapable": {
@@ -573,7 +573,7 @@
 		"tier": 3,
 		"type": "negative",
 		"modifiers": {
-			"unit_recruitment_discount": -0.25
+			"nation_unit_recruitment_discount": -0.25
 		}
 	}
 }

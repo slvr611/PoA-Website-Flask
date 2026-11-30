@@ -30,7 +30,31 @@ renames item_id -> _id, but only AFTER this helper runs in the route. An
 earlier version of this fix matched on `_id` at this stage and silently
 matched nothing, since every submitted district still had `item_id`.
 """
-from routes.nation_routes import _restore_live_district_upgrades
+from routes.nation_routes import _restore_live_district_upgrades, _deserialize_district_upgrades
+
+
+class TestDeserializeDistrictUpgrades:
+    """Regression: imperial_district's `upgrades` was never run through this
+    parsing step (only districts list entries were), so it was saved to the
+    DB as the raw JSON string '[]' from DistrictDict's hidden input instead
+    of an actual list -- which in turn meant _reconcile_district_upgrades'
+    `dist.get("upgrades") == snapshot` comparison (string vs. parsed list)
+    could never match, so the live-value restore path never ran either."""
+
+    def test_parses_json_string_in_place(self):
+        dist = {"upgrades": '["tier1", "tier2"]'}
+        _deserialize_district_upgrades(dist)
+        assert dist["upgrades"] == ["tier1", "tier2"]
+
+    def test_malformed_json_falls_back_to_empty_list(self):
+        dist = {"upgrades": "not json"}
+        _deserialize_district_upgrades(dist)
+        assert dist["upgrades"] == []
+
+    def test_leaves_an_already_deserialized_list_untouched(self):
+        dist = {"upgrades": ["tier1"]}
+        _deserialize_district_upgrades(dist)
+        assert dist["upgrades"] == ["tier1"]
 
 
 class TestRestoreLiveDistrictUpgrades:

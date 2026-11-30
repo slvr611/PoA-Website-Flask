@@ -49,10 +49,14 @@ def js_terrain_move_cost(hex_map_js_source):
 
 
 def _expected_move_cost(terrain_data):
-    """Mirrors both compute_admin_range_out_of_range()'s move_cost dict comprehension
-    and loadConfig()'s `v.speed_cost || v.naval_speed_cost` rule: land cost if set,
-    else naval cost, else impassable (terrain excluded from the JS table entirely)."""
-    return terrain_data.get("speed_cost") or terrain_data.get("naval_speed_cost")
+    """Mirrors both terrain_move_cost()'s rule (used by compute_admin_range_out_of_range)
+    and loadConfig()'s rule: the cheaper of speed_cost/naval_speed_cost when both are
+    set, else whichever is set, else impassable (terrain excluded from the JS table
+    entirely)."""
+    land, naval = terrain_data.get("speed_cost"), terrain_data.get("naval_speed_cost")
+    if land and naval:
+        return min(land, naval)
+    return land or naval
 
 
 class TestTerrainMoveCostParity:

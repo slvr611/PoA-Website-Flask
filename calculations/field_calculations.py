@@ -1760,8 +1760,16 @@ def check_job_requirements(target, job_details, overall_total_modifiers, region_
                 # A wonder nobody has built yet can't be owned by anyone —
                 # that's an unmet requirement, not a crash (find_one()
                 # returning None is the normal case for any wonder that
-                # simply hasn't been constructed yet by any nation).
-                if not wonder_doc or str(target.get("_id", "")) != wonder_doc.get("owner_nation", ""):
+                # simply hasn't been constructed yet by any nation). A
+                # wonder the nation owns but has toggled inactive doesn't
+                # satisfy the requirement either, same as an unequipped
+                # artifact not satisfying check_unit_requirements's
+                # "artifact" requirement.
+                if (
+                    not wonder_doc
+                    or not wonder_doc.get("active", True)
+                    or str(target.get("_id", "")) != wonder_doc.get("owner_nation", "")
+                ):
                     meets_requirements = False
         elif requirement == "empire":
             if target.get("empire", False) != value:
@@ -1986,7 +1994,8 @@ def _apply_special_mod_multipliers(stripped_key, val, obj, linked_schema):
 
 
 def _extract_labeled_from_object(obj, required_fields, linked_schema, target_data_type,
-                                  modifier_prefix, base_label, field_name="", target=None):
+                                  modifier_prefix, base_label, field_name="", target=None,
+                                  required_scope=None):
     """Extract labeled modifier entries from a single linked object.
 
     Returns [{"label": str, "modifiers": dict}].
@@ -1997,6 +2006,13 @@ def _extract_labeled_from_object(obj, required_fields, linked_schema, target_dat
 
     Keys that cannot be matched to target_data_type produce a DEBUG print and are
     skipped so they don't silently corrupt totals.
+
+    required_scope mirrors collect_external_modifiers_from_object's own parameter
+    of the same name (see its docstring) — needed whenever the linked entity is the
+    SAME type as the target (e.g. a nation reading its overlord's "modifiers" array)
+    and could otherwise have several scopes that all share the same target_type
+    (nation_self AND nation_vassals both target "nation"), which a plain target_type
+    check can't tell apart.
     """
     schema_props = (linked_schema or {}).get("properties", {})
     plain_mods = {}        # accumulated under base_label
@@ -2054,7 +2070,23 @@ def _extract_labeled_from_object(obj, required_fields, linked_schema, target_dat
             from calculations.source_adapters import _resolve_modifier_type as _res_mod_type_ext
             for modifier in obj[req_field]:
                 scope = modifier.get("scope", "")
-                if scope:
+                if required_scope:
+                    # This requirement only wants ONE specific scope (e.g.
+                    # nation_vassals on an overlord) — see this function's
+                    # own docstring and collect_external_modifiers_from_object's
+                    # matching check, which this mirrors.
+                    if scope != required_scope:
+                        continue
+                    mod_field = _res_mod_type_ext(modifier)
+                    mod_val = modifier.get("value", 0)
+                    if mod_field and mod_val:
+                        scaling = modifier.get("scaling", "flat")
+                        scaling_x = float(modifier.get("scaling_x") or 1)
+                        scaling_extra = modifier.get("scaling_extra") or ""
+                        if scaling and scaling != "flat" and target is not None:
+                            mod_val = mod_val * get_scaling_multiplier(scaling, target, scaling_x=scaling_x, scaling_extra=scaling_extra)
+                        plain_mods[mod_field] = plain_mods.get(mod_field, 0) + mod_val
+                elif scope:
                     tgt = _scope_defs_local.get(scope, {}).get("target_type", "")
                     if tgt != target_data_type:
                         continue
@@ -2161,8 +2193,10 @@ def _collect_external_labeled(target, schema, target_data_type):
             continue
 
         modifier_prefix = None
+        required_scope = None
         if isinstance(required_fields, dict):
             modifier_prefix = required_fields.get("modifier_prefix")
+            required_scope = required_fields.get("required_scope")
             required_fields = required_fields.get("fields", [])
 
         if required_fields is None:
@@ -2207,12 +2241,14 @@ def _collect_external_labeled(target, schema, target_data_type):
                         tagged.extend(_extract_labeled_from_object(
                             link, plain_required, link_schema,
                             target_data_type, modifier_prefix, obj_label, field_name, target=target,
+                            required_scope=required_scope,
                         ))
                         # Extract from the target object
                         if tgt_obj is not None:
                             tagged.extend(_extract_labeled_from_object(
                                 tgt_obj, plain_required, linked_schema,
                                 target_data_type, modifier_prefix, obj_label, field_name, target=target,
+                                required_scope=required_scope,
                             ))
 
                 # ── queryTargetAttribute pattern (wonders, vassals, owned_markets) ──
@@ -2231,6 +2267,7 @@ def _collect_external_labeled(target, schema, target_data_type):
                         tagged.extend(_extract_labeled_from_object(
                             obj, plain_required, linked_schema,
                             target_data_type, modifier_prefix, obj_label, field_name, target=target,
+                            required_scope=required_scope,
                         ))
 
                 # ── simple direct-link pattern (overlord, religion, region) ──
@@ -2246,6 +2283,7 @@ def _collect_external_labeled(target, schema, target_data_type):
                     tagged.extend(_extract_labeled_from_object(
                         obj, plain_required, linked_schema,
                         target_data_type, modifier_prefix, obj_label, field_name, target=target,
+                        required_scope=required_scope,
                     ))
 
             except Exception as exc:
@@ -3264,14 +3302,11 @@ def _compute_legal_placement(nation, owned_tiles=None):
         )
         if oor_set and all_candidate_tiles:
             try:
-                from helpers.hex_map_helpers import _dijkstra_from_sources
+                from helpers.hex_map_helpers import _dijkstra_from_sources, terrain_move_cost_table
                 IMPASSABLE = 9999
                 INF = float("inf")
                 terrain_data = json_data.get("terrains", {})
-                terrain_move_costs = {
-                    k: v.get("speed_cost") or v.get("naval_speed_cost") or IMPASSABLE
-                    for k, v in terrain_data.items()
-                }
+                terrain_move_costs = terrain_move_cost_table(terrain_data, IMPASSABLE)
                 portal_map = {}
                 for t in owned_tiles:
                     p = t.get("portal")
@@ -3665,6 +3700,174 @@ def check_unit_requirements(target, unit_details,
 
     return meets_requirements
 
+MAX_UNIT_RECRUITMENT_DISCOUNT = 0.5
+
+
+def _nation_in_offensive_war(target):
+    """True if the nation is an Attacker in a war that is live this session
+    (same liveness check as nation_war_support_tick)."""
+    nation_id = str(target.get("_id", "") or "")
+    if not nation_id:
+        return False
+    try:
+        gm = mongo.db.global_modifiers.find_one({"name": "global_modifiers"})
+        current_session = gm.get("session_counter", 0) if gm else 0
+        war_ids = []
+        for link in mongo.db.war_links.find({"participant": nation_id, "stance": "Attacker"}, {"war": 1}):
+            try:
+                war_ids.append(ObjectId(link["war"]))
+            except Exception:
+                pass
+        if not war_ids:
+            return False
+        for war in mongo.db.wars.find({"_id": {"$in": war_ids}}, {"session_declared": 1, "session_ended": 1}):
+            ended = war.get("session_ended")
+            if war.get("session_declared", 0) <= current_session and (ended is None or ended >= current_session):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _nation_market_unit_discounts(target):
+    """[{"label", "land", "naval"}] -- one entry per market the nation belongs
+    to whose market_type law grants member_land_unit_discount and/or
+    member_naval_unit_discount."""
+    entries = []
+    nation_id = str(target.get("_id", "") or "")
+    if not nation_id:
+        return entries
+    try:
+        market_ids = []
+        for link in mongo.db.market_links.find({"member": nation_id}, {"market": 1}):
+            try:
+                market_ids.append(ObjectId(link["market"]))
+            except Exception:
+                pass
+        if not market_ids:
+            return entries
+        laws = (category_data.get("markets", {}).get("schema", {}).get("properties", {})
+                .get("market_type", {}).get("laws", {}))
+        for market in mongo.db.markets.find({"_id": {"$in": market_ids}}, {"name": 1, "market_type": 1}):
+            market_type = market.get("market_type", "")
+            law = laws.get(market_type, {})
+            land = law.get("member_land_unit_discount", 0) or 0
+            naval = law.get("member_naval_unit_discount", 0) or 0
+            if land or naval:
+                entries.append({
+                    "label": f"Market: {market.get('name', 'Unknown')} ({market_type})",
+                    "land": land,
+                    "naval": naval,
+                })
+    except Exception:
+        pass
+    return entries
+
+
+def _recruitment_discount_keys(src, domain, offensive_war):
+    """This source's total recruitment discount for a unit domain."""
+    value = (src.get("unit_recruitment_discount", 0) or 0) + (src.get(f"{domain}_unit_discount", 0) or 0)
+    if offensive_war:
+        value += src.get("unit_recruitment_discount_during_offensive_war", 0) or 0
+    return value
+
+
+def calculate_unit_recruitment_discount(target, unit_type, modifier_sources, tagged_sources=None):
+    """Return (discount, sources) for a unit type.
+
+    discount: fraction off recruitment cost (positive = cheaper, negative =
+    pricier), capped at MAX_UNIT_RECRUITMENT_DISCOUNT. Sums, across all
+    modifier sources: unit_recruitment_discount (all units),
+    land_unit_discount / naval_unit_discount (support units are Land units),
+    unit_recruitment_discount_during_offensive_war (only while the nation is
+    an Attacker in a live war), plus market membership's
+    member_land_unit_discount / member_naval_unit_discount.
+
+    sources: [{"label", "value"}] naming where the uncapped total came from.
+    Labels come from tagged_sources; if those don't add up to the
+    modifier_sources total (some source isn't tagged), an "Other" entry
+    makes up the difference so the list always sums to the real total.
+
+    Market and war lookups are memoized on the target's _calc_cache, since
+    this runs once per unit type."""
+    domain = "naval" if unit_type == "naval" else "land"
+
+    cache = target.get("_calc_cache")
+    if not isinstance(cache, dict):
+        cache = {}
+        target["_calc_cache"] = cache
+    ctx = cache.get("_recruitment_discount_ctx")
+    if ctx is None:
+        ctx = {"markets": _nation_market_unit_discounts(target), "offensive_war": None}
+        cache["_recruitment_discount_ctx"] = ctx
+
+    needs_war_check = any(src.get("unit_recruitment_discount_during_offensive_war") for src in modifier_sources)
+    if needs_war_check and ctx["offensive_war"] is None:
+        ctx["offensive_war"] = _nation_in_offensive_war(target)
+    offensive_war = bool(needs_war_check and ctx["offensive_war"])
+
+    modifier_total = sum(_recruitment_discount_keys(src, domain, offensive_war) for src in modifier_sources)
+
+    sources = []
+    tagged_total = 0
+    for ts in tagged_sources or []:
+        mods = ts.get("modifiers", {}) or {}
+        value = _recruitment_discount_keys(mods, domain, offensive_war)
+        if value:
+            label = ts.get("label", "Unknown")
+            if offensive_war and mods.get("unit_recruitment_discount_during_offensive_war"):
+                label += " (incl. offensive war)"
+            sources.append({"label": label, "value": value})
+            tagged_total += value
+    leftover = modifier_total - tagged_total
+    if abs(leftover) > 1e-9:
+        sources.append({"label": "Other", "value": leftover})
+
+    for m in ctx["markets"]:
+        value = m.get(domain, 0)
+        if value:
+            sources.append({"label": m["label"], "value": value})
+
+    total = sum(s["value"] for s in sources)
+    return min(total, MAX_UNIT_RECRUITMENT_DISCOUNT), sources
+
+
+def _fmt_discount(value):
+    pct = round(value * 100, 1)
+    pct = int(pct) if pct == int(pct) else pct
+    return f"{pct}% off" if value >= 0 else f"+{-pct}% cost"
+
+
+def _fmt_money(value):
+    return f"${int(value) if value == int(value) else value}"
+
+
+def build_recruitment_cost_breakdown(base_cost, final_cost, discount, sources):
+    """Tooltip rows for the nation page's unit Cost cell (rendered by
+    context-tooltips.js as "label: value"; "Before Cap"/"Total" rows get a
+    separator)."""
+    rows = [{"label": "Base", "value": _fmt_money(base_cost)}]
+    for s in sources:
+        rows.append({"label": s["label"], "value": _fmt_discount(s["value"])})
+    uncapped = sum(s["value"] for s in sources)
+    if uncapped > discount + 1e-9:
+        rows.append({"label": "Before Cap", "value": _fmt_discount(uncapped)})
+        rows.append({"label": "Cap", "value": f"{int(MAX_UNIT_RECRUITMENT_DISCOUNT * 100)}% off max"})
+    rows.append({"label": "Total", "value": f"{_fmt_money(final_cost)} ({_fmt_discount(discount)})" if discount else _fmt_money(final_cost)})
+    return rows
+
+
+def apply_recruitment_discount(cost, discount):
+    """Discounted cost, rounded the same way as upkeep multipliers: up when
+    the cost is reduced, down when it is increased."""
+    value = cost * (1 - discount)
+    if discount > 0:
+        return int(math.ceil(value - 1e-9))
+    if discount < 0:
+        return int(math.floor(value + 1e-9))
+    return cost
+
+
 def calculate_unit_details(target, unit_type, modifier_totals, district_totals, tech_totals, city_totals, law_totals, external_modifiers_total, schema=None, district_details=None, tagged_sources=None):
     unit_details = load_db_units(unit_type)
 
@@ -3697,6 +3900,9 @@ def calculate_unit_details(target, unit_type, modifier_totals, district_totals, 
         for k, v in src.items():
             if k.startswith("unit_access_") and v > 0:
                 _unlocked_units.add(k[len("unit_access_"):])
+
+    recruitment_discount, recruitment_discount_sources = calculate_unit_recruitment_discount(
+        target, unit_type, modifier_sources, tagged_sources)
 
     new_unit_details = {}
     for unit, details in unit_details.items():
@@ -3733,6 +3939,15 @@ def calculate_unit_details(target, unit_type, modifier_totals, district_totals, 
                         new_upkeep = int(round(new_upkeep))
                     new_details["upkeep"][resource] = new_upkeep
 
+            _base_money_cost = (new_details.get("recruitment_cost") or {}).get("money")
+            if _base_money_cost is not None:
+                new_details["base_recruitment_cost"] = {"money": _base_money_cost}
+                new_details["recruitment_discount"] = recruitment_discount
+                _final_cost = apply_recruitment_discount(_base_money_cost, recruitment_discount)
+                new_details["recruitment_cost"] = {"money": _final_cost}
+                new_details["recruitment_cost_breakdown"] = build_recruitment_cost_breakdown(
+                    _base_money_cost, _final_cost, recruitment_discount, recruitment_discount_sources)
+
             new_details["effective_stats"], new_details["stat_breakdown"] = _apply_unit_stat_modifiers(
                 new_details["base_stats"],
                 new_details.get("unit_type", ""),
@@ -3746,6 +3961,17 @@ def calculate_unit_details(target, unit_type, modifier_totals, district_totals, 
             new_unit_details[unit] = new_details
 
     return new_unit_details
+
+def _modifier_source_active(obj):
+    """Whether a linked modifier source (artifact, wonder, etc.) is currently
+    contributing its effects to whatever it's linked to. Different source
+    types use different field names for the same on/off toggle -- artifacts
+    use "equipped" (you can carry one unequipped), wonders use "active"
+    ("equipped" doesn't make sense for a fixed structure) -- but either one
+    defaults to True when absent, and the object stays active unless the
+    specific field it uses is explicitly set False."""
+    return obj.get("equipped", True) and obj.get("active", True)
+
 
 def collect_external_requirements(target, schema, target_data_type):
     external_reqs = schema.get("external_calculation_requirements", {})
@@ -3844,7 +4070,7 @@ def collect_external_requirements(target, schema, target_data_type):
                     linked_objects = list(mongo.db[collection].find({query_target: str(target.get("_id", ""))}))
 
                 for object in linked_objects:
-                    if object.get("equipped", True):
+                    if _modifier_source_active(object):
                         collected_modifiers.extend(collect_external_modifiers_from_object(object, required_fields, linked_object_schema, target_data_type, modifier_prefix, fields_as_modifiers, target=target, required_scope=required_scope))
             else:
                 object_id = target.get(field)
@@ -3898,7 +4124,7 @@ def collect_external_modifiers_from_object(object, required_fields, linked_objec
                         query_target = req_field_schema["queryTargetAttribute"]
                         linked_objects = list(mongo.db[collection].find({query_target: str(object["_id"])}))
                         for nested_obj in linked_objects:
-                            if nested_obj.get("equipped", True):
+                            if _modifier_source_active(nested_obj):
                                 collected_modifiers.extend(collect_external_modifiers_from_object(nested_obj, value, nested_schema, target_data_type, modifier_prefix, target=target, required_scope=required_scope))
             continue
         else:

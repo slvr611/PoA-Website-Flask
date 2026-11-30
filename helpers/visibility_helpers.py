@@ -212,12 +212,12 @@ NATION_VIEW_FIELD_TIERS = {
     "remaining_import_slots": 1, "import_slots": 1,
     "remaining_export_slots": 1, "export_slots": 1, "trade_speed": 1,
     "trade_routes": 1,
-    "diseases": 1,
+    "diseases": 1, "infamy": 1,
 
     # Tier 2 — stability / internal laws & stances
     "stability": 2, "stability_gain_chance": 2, "stability_loss_chance": 2,
     "stability_loss_chance_on_leader_death": 2,
-    "infamy": 2, "war_support": 2, "prosperity_role": 2, "karma": 2, "rolling_karma": 2,
+    "war_support": 2, "prosperity_role": 2, "karma": 2, "rolling_karma": 2,
     "temporary_karma": 2, "diplomatic_range": 2, "migration_distance": 2,
     "stationary_delay": 2, "pop_loss_chance": 2, "origin": 2, "temperament": 2,
     "government_type": 2, "succession_type": 2, "nomad_camp_type": 2,

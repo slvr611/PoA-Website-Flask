@@ -80,6 +80,12 @@
         "label": "Archived",
         "description": "The wonder still exists and remains viewable, but is not owned by any nation and is excluded from the running total wonder cost."
       },
+      "active": {
+        "bsonType": "boolean",
+        "label": "Active",
+        "description": "Whether the wonder's effects (modifiers and external_modifiers) are currently turned on for its owner nation and ruling characters. The owning nation's player can toggle this freely without losing ownership of the wonder -- the same idea as unequipping an artifact.",
+        "default": true
+      },
       "external_modifiers": {
         "bsonType": "array",
         "label": "Mechanical Modifiers",

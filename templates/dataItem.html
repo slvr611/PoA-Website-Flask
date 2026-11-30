@@ -834,6 +834,31 @@
 		</div>
 	</div>
 
+	{% if data_type == "artifacts" and show_artifact_claim %}
+	{% set claim_base = request.path.replace('/item/', '/claim/') %}
+	<div class="surface-card" style="margin:0 28px 24px;">
+		<h3>Claim Ownership</h3>
+		{% if claimable_characters %}
+		<form method="POST" action="{{ claim_base }}/request" data-prevent-enter-submit="true">
+			<label for="claim_character_id">Assign this artifact to</label>
+			<select class="form-control" id="claim_character_id" name="character_id" required>
+				{% for c in claimable_characters %}
+				<option value="{{ c._id }}">{{ c.name }}</option>
+				{% endfor %}
+			</select>
+			<label for="claim_reason">Reason</label>
+			<input type="text" class="form-control" id="claim_reason" name="reason" value="" required>
+			{% if g.user.is_admin %}
+				<button type="submit" formaction="{{ claim_base }}/save">Assign Immediately</button>
+			{% endif %}
+			<button type="submit">Request Ownership</button>
+		</form>
+		{% else %}
+		<p class="empty-state">You need a character before you can request ownership of this artifact.</p>
+		{% endif %}
+	</div>
+	{% endif %}
+
 	{% if item_view %}
 	{% if item_view.num_rows[:6] %}
 	<div class="stat-strip">

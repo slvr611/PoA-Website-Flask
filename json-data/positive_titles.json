@@ -562,7 +562,7 @@
 		"tier": 1,
 		"type": "positive",
 		"modifiers": {
-			"unit_recruitment_discount": 0.15
+			"nation_unit_recruitment_discount": 0.15
 		}
 	},
 	"the_journeyman": {
@@ -570,7 +570,7 @@
 		"tier": 2,
 		"type": "positive",
 		"modifiers": {
-			"unit_recruitment_discount": 0.25
+			"nation_unit_recruitment_discount": 0.25
 		}
 	},
 	"the_master": {
@@ -578,7 +578,7 @@
 		"tier": 3,
 		"type": "positive",
 		"modifiers": {
-			"unit_recruitment_discount": 0.35
+			"nation_unit_recruitment_discount": 0.35
 		}
 	},
 	"the_chosen_of_the_symphonist": {

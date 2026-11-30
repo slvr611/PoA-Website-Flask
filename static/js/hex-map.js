@@ -89,9 +89,10 @@ const RESOURCE_COLORS = Object.fromEntries(ALL_RESOURCES.map(r => [r.key, _resou
 // Alpha applied to all terrain fills so the background image shows through.
 const TERRAIN_FILL_ALPHA = 0.40;
 
-// Land movement costs per terrain — seeded with fallback values, overwritten by
-// loadConfig() from the server's terrains.json data (speed_cost, falling back to
-// naval_speed_cost). Terrain with no entry → impassable to the admin-range Dijkstra.
+// Movement costs per terrain — seeded with fallback values, overwritten by
+// loadConfig() from the server's terrains.json data: speed_cost, or
+// naval_speed_cost, or the cheaper of the two when a terrain (e.g. river) has
+// both. Terrain with no entry → impassable to the admin-range Dijkstra.
 //
 // This table (and the route-tier reduction / admin*4|8 limit formula used in
 // _computeAllAdminRanges below) mirrors helpers/hex_map_helpers.py's
@@ -113,7 +114,7 @@ const TERRAIN_MOVE_COST = {
     hazardous_land:  3,
     dense_forest:    4,
     mountain:        5,
-    river:           3,
+    river:           1,
     shallow_water:   1,
     deep_water:      3,
     hazardous_water: 3,
@@ -457,10 +458,13 @@ class HexMapViewer {
         }
         if (cfg.terrains) {
             // Rebuild movement costs from the server's terrains.json — same rule as
-            // the backend: speed_cost, else naval_speed_cost, else impassable.
+            // the backend: speed_cost, or naval_speed_cost, or the cheaper of the
+            // two when both are set (e.g. river: crossable by road or by boat).
             for (const k of Object.keys(TERRAIN_MOVE_COST)) delete TERRAIN_MOVE_COST[k];
             for (const [k, v] of Object.entries(cfg.terrains)) {
-                const cost = v.speed_cost || v.naval_speed_cost;
+                const cost = (v.speed_cost && v.naval_speed_cost)
+                    ? Math.min(v.speed_cost, v.naval_speed_cost)
+                    : (v.speed_cost || v.naval_speed_cost);
                 if (cost) TERRAIN_MOVE_COST[k] = cost;
             }
         }
@@ -2309,14 +2313,20 @@ class HexMapViewer {
                 html += row('Route Owner', routeOwnerHtml);
                 html += row('Route Tier', `Tier ${tile.route.tier || '?'}`);
             }
-            if (this._editMode) html += this._buildEditForm(q, r, tile);
+            // Admins also get the edit form outside batch edit mode — this is
+            // the "direct edit mode" the portal save check (below, in the
+            // Save button handler) tells the user to switch to; without this,
+            // that instruction had nowhere to send them, since the form only
+            // ever rendered while _editMode (batch mode) was on, and portal
+            // saves are unconditionally refused in batch mode.
+            if (this._editMode || this.isAdmin) html += this._buildEditForm(q, r, tile);
         } else {
             html += `<div class="hex-detail-empty">Empty tile (no data)</div>`;
-            if (this._editMode) html += this._buildEditForm(q, r, {});
+            if (this._editMode || this.isAdmin) html += this._buildEditForm(q, r, {});
         }
 
         this.detailPanel.innerHTML = html;
-        if (this._editMode) this._bindEditForm(q, r);
+        if (this._editMode || this.isAdmin) this._bindEditForm(q, r);
 
         // On mobile, tile details live in a bottom sheet over the map rather
         // than a sidebar that stacks below the (often off-screen) canvas.

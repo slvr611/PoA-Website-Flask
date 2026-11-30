@@ -296,12 +296,34 @@ class DistrictAdapter:
         # every nation on every calculation).
         _support_map = get_district_support_map(target)
 
+        # Nomads have no fixed city grid tying a district to the one tile
+        # it happens to sit on -- every other node-activation rule already
+        # treats a nomadic nation's whole territory as one contiguous
+        # resource pool (see field_calculations.py's "for nomadic nations
+        # every territory node tile is automatically active"). A district
+        # synergy bonus must follow the same rule: for a nomad, it applies
+        # as long as the required resource exists ANYWHERE in territory,
+        # not only on this specific district's own tile.
+        _is_nomadic = law_totals.get("nomadic", 0) > 0
+        _territory_node_types = set(_cache.get("territory_node_counts", {}).keys()) if _is_nomadic else set()
+
         def synergy_matches(node, requirement):
             if not node:
                 return False
             if isinstance(requirement, list):
                 return "any" in requirement or node in requirement
             return requirement == "any" or node == requirement
+
+        def synergy_bonus_applies(node, requirement):
+            """Whether the synergy's modifiers (not the separate node-active
+            bump, which stays tied to the district's own tile) should apply."""
+            if _is_nomadic:
+                if not _territory_node_types:
+                    return False
+                if isinstance(requirement, list):
+                    return "any" in requirement or bool(_territory_node_types & set(requirement))
+                return requirement == "any" or requirement in _territory_node_types
+            return synergy_matches(node, requirement)
 
         def get_synergies(dd):
             if "synergies" in dd:
@@ -354,15 +376,21 @@ class DistrictAdapter:
                 # Synergy modifiers
                 node_bonus_applied = False
                 for syn in get_synergies(dd):
-                    if synergy_matches(district_node, syn.get("requirement", "")):
+                    requirement = syn.get("requirement", "")
+                    if synergy_bonus_applies(district_node, requirement):
                         syn_mods = syn.get("modifiers", {})
                         if isinstance(syn_mods, list):
                             syn_mods = _db_dist_mods_to_dict(syn_mods, target_type="nation", target=target)
                         for _sk, _sv in syn_mods.items():
                             mods[_sk] = mods.get(_sk, 0) + _sv
-                        if syn.get("node_active", True) and district_node and not node_bonus_applied:
-                            mods[district_node + "_nodes"] = mods.get(district_node + "_nodes", 0) + 1
-                            node_bonus_applied = True
+                    # Node-active bump stays tied to the district's own tile
+                    # regardless of nomadism -- a nomad's node-activation
+                    # total is already corrected unconditionally elsewhere
+                    # (field_calculations.py), so this is purely about which
+                    # district's tile actually carries the node.
+                    if synergy_matches(district_node, requirement) and syn.get("node_active", True) and district_node and not node_bonus_applied:
+                        mods[district_node + "_nodes"] = mods.get(district_node + "_nodes", 0) + 1
+                        node_bonus_applied = True
                 if not node_bonus_applied and district_node:
                     mods[district_node + "_nodes"] = mods.get(district_node + "_nodes", 0) + 1
 
@@ -405,12 +433,13 @@ class DistrictAdapter:
             mods = dict(dd.get("modifiers", {}))
             node_bonus_applied = False
             for syn in get_synergies(dd):
-                if synergy_matches(district_node, syn.get("requirement", "")):
+                requirement = syn.get("requirement", "")
+                if synergy_bonus_applies(district_node, requirement):
                     for _sk, _sv in syn.get("modifiers", {}).items():
                         mods[_sk] = mods.get(_sk, 0) + _sv
-                    if syn.get("node_active", True) and district_node and not node_bonus_applied:
-                        mods[district_node + "_nodes"] = mods.get(district_node + "_nodes", 0) + 1
-                        node_bonus_applied = True
+                if synergy_matches(district_node, requirement) and syn.get("node_active", True) and district_node and not node_bonus_applied:
+                    mods[district_node + "_nodes"] = mods.get(district_node + "_nodes", 0) + 1
+                    node_bonus_applied = True
             if not node_bonus_applied and district_node:
                 mods[district_node + "_nodes"] = mods.get(district_node + "_nodes", 0) + 1
             if mods:

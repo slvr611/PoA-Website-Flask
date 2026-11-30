@@ -1179,7 +1179,7 @@
             "strength": -1
           },
           "Very High": {
-            "recruit_percentage": 0.4,
+            "recruit_percentage": 0.45,
             "strength": -2,
             "karma": -1
           },
@@ -1189,7 +1189,7 @@
             "karma": -3
           },
           "Rebellion": {
-            "recruit_percentage": 0.5
+            "recruit_percentage": 0.6
           }
         }
       },
@@ -2154,7 +2154,8 @@
           "name",
           "node",
           "era_created",
-          "legacy_status"
+          "legacy_status",
+          "active"
         ]
       },
       "export_slots": {

@@ -7,7 +7,7 @@ from helpers.form_helpers import validate_form_with_jsonschema
 from routes.nation_routes import edit_nation, nation_edit_request, nation_edit_approve
 from app_core import category_data, mongo, rarity_rankings, json_data, find_dict_in_list, upload_bytes_to_s3
 from helpers.auth_helpers import admin_required
-from helpers.visibility_helpers import gate_item_view, gate_item_edit, ITEM_VIEW_FIELD_TIERS
+from helpers.visibility_helpers import gate_item_view, gate_item_edit, ITEM_VIEW_FIELD_TIERS, is_item_owner
 from helpers.data_item_view_helpers import build_item_view
 from calculations.field_calculations import calculate_all_fields
 from pymongo import ASCENDING
@@ -582,6 +582,19 @@ def data_item(data_type, item_ref):
             "nation": item,
         }
 
+    artifact_claim_extras = {}
+    if data_type == "artifacts" and g.user and not is_item_owner(data_type, item, g.user):
+        player = mongo.db.players.find_one({"id": g.user.get("id")}, {"_id": 1})
+        claimable_characters = []
+        if player:
+            claimable_characters = list(mongo.db.characters.find(
+                {"player": str(player["_id"])}, {"name": 1}
+            ).sort("name", ASCENDING))
+        artifact_claim_extras = {
+            "show_artifact_claim": True,
+            "claimable_characters": claimable_characters,
+        }
+
     template_name = "units_item.html" if data_type == "units" else "dataItem.html"
     if data_type == "diseases":
         template_name = "diseases_item.html"
@@ -638,6 +651,7 @@ def data_item(data_type, item_ref):
         field_tiers=field_tiers,
         primary_nations=primary_nations,
         item_view=item_view,
+        **artifact_claim_extras,
         **disease_extras,
         **trade_route_extras,
     )
@@ -1107,6 +1121,95 @@ def data_item_clone_approve(data_type, item_ref):
         flash(f"Change request #{change_id} created and approved.")
 
     return _clone_redirect(data_type, item)
+
+# Artifacts have no "request to take ownership" path through the generic
+# data_item_edit_request flow: gate_item_edit (helpers/visibility_helpers.py)
+# only lets the current owner (or an admin) reach the edit form at all, so a
+# player who doesn't yet own an artifact can never get to the form that would
+# let them change its "owner" field. This is a narrow, dedicated route
+# instead of loosening gate_item_edit, so a non-owner can only ever request
+# the one field (owner) rather than gaining edit access to rarity,
+# effect_description, modifiers, etc. on an artifact that isn't theirs.
+def _artifact_claim_change(item, character_id, reason):
+    """Build (and submit) the owner-reassignment change request shared by
+    both the player-facing request route and the admin immediate-save
+    route. Returns (change_id, character) or (None, None) if character_id
+    doesn't resolve to a real character."""
+    character = None
+    if ObjectId.is_valid(character_id):
+        character = mongo.db.characters.find_one(
+            {"_id": ObjectId(character_id)}, {"_id": 1, "name": 1}
+        )
+    if not character:
+        return None, None
+
+    before_data = deepcopy(item)
+    after_data = deepcopy(item)
+    after_data["owner"] = character_id
+
+    change_id = request_change(
+        data_type="artifacts",
+        item_id=item["_id"],
+        change_type="Update",
+        before_data=before_data,
+        after_data=after_data,
+        reason=f"Ownership claim (assign to {character.get('name', character_id)}): {reason}",
+    )
+    return change_id, character
+
+
+@data_item_routes.route("/artifacts/claim/<item_ref>/request", methods=["POST"])
+def artifact_claim_request(item_ref):
+    _, _, item = get_data_on_item("artifacts", item_ref)
+
+    if not g.user:
+        flash("You must be logged in to claim an artifact.")
+        return redirect(f"/artifacts/item/{item_ref}")
+
+    player = mongo.db.players.find_one({"id": g.user.get("id")}, {"_id": 1})
+    player_id = str(player["_id"]) if player else None
+
+    character_id = request.form.get("character_id", "")
+    # Restrict to the requester's own characters — the dropdown only ever
+    # offers these, but the form is still a POST a player could tamper
+    # with, and this is the only check standing between that and requesting
+    # ownership be handed to a character that isn't theirs.
+    owned_character = None
+    if player_id and ObjectId.is_valid(character_id):
+        owned_character = mongo.db.characters.find_one(
+            {"_id": ObjectId(character_id), "player": player_id}, {"_id": 1}
+        )
+    if not owned_character:
+        flash("You can only request an artifact be assigned to one of your own characters.")
+        return redirect(f"/artifacts/item/{item_ref}")
+
+    reason = request.form.get("reason", "No Reason Given")
+    change_id, _character = _artifact_claim_change(item, character_id, reason)
+    if change_id is None:
+        flash("Select a valid character to claim this artifact for.")
+        return redirect(f"/artifacts/item/{item_ref}")
+
+    flash(f"Ownership request #{change_id} created and awaits admin approval.")
+    return redirect(f"/artifacts/item/{item_ref}")
+
+
+@data_item_routes.route("/artifacts/claim/<item_ref>/save", methods=["POST"])
+@admin_required
+def artifact_claim_approve(item_ref):
+    _, _, item = get_data_on_item("artifacts", item_ref)
+
+    character_id = request.form.get("character_id", "")
+    reason = request.form.get("reason", "No Reason Given")
+    change_id, _character = _artifact_claim_change(item, character_id, reason)
+    if change_id is None:
+        flash("Select a valid character to assign this artifact to.")
+        return redirect(f"/artifacts/item/{item_ref}")
+
+    approve_change(change_id)
+
+    flash(f"Ownership request #{change_id} created and approved.")
+    return redirect(f"/artifacts/item/{item_ref}")
+
 
 @data_item_routes.route("/<data_type>/delete/<item_ref>/request", methods=["POST"])
 def data_item_delete_request(data_type, item_ref):

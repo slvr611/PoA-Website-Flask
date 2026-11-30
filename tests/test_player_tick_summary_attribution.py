@@ -49,7 +49,7 @@ class TestDiseaseJobDeathTickNamesAffectedNations:
         test_db["pops"].insert_one({"nation": str(nation_id), "diseases": [str(disease_id)]})
 
         with _patch_mongo(test_db), patch("helpers.tick_helpers.random.random", return_value=0.0):
-            result = th.disease_job_death_tick([], [], {}, pending=[])
+            result, _player_result = th.disease_job_death_tick([], [], {}, pending=[])
 
         assert "Testland: 1" in result
         assert "Crimson Rot" in result
@@ -72,11 +72,74 @@ class TestDiseaseJobDeathTickNamesAffectedNations:
         ])
 
         with _patch_mongo(test_db), patch("helpers.tick_helpers.random.random", return_value=0.0):
-            result = th.disease_job_death_tick([], [], {}, pending=[])
+            result, _player_result = th.disease_job_death_tick([], [], {}, pending=[])
 
         assert "Alphaland: 2" in result
         assert "Betaland: 1" in result
         assert "3 pop(s) died" in result
+
+
+class TestDiseaseJobDeathTickPlayerAttribution:
+    """disease_job_death_tick runs once for the whole batch rather than
+    per-nation, so it can't use tick()'s usual old_nation-based player
+    attribution — it builds its own player_result instead. Previously a
+    player nation's pop losses to disease were only ever visible in the
+    full/admin tick summary, never the player's own."""
+
+    def test_player_nation_death_appears_in_player_result(self, test_db):
+        disease_id = ObjectId()
+        nation_id = ObjectId()
+        test_db["diseases"].insert_one({
+            "_id": disease_id, "name": "Crimson Rot", "job_death_chance": 1.0,
+        })
+        test_db["nations"].insert_one({"_id": nation_id, "name": "Testland", "temperament": "Player"})
+        test_db["pops"].insert_one({"nation": str(nation_id), "diseases": [str(disease_id)]})
+
+        with _patch_mongo(test_db), patch("helpers.tick_helpers.random.random", return_value=0.0):
+            _result, player_result = th.disease_job_death_tick([], [], {}, pending=[])
+
+        assert "Testland: 1" in player_result
+        assert "Crimson Rot" in player_result
+
+    def test_ai_nation_death_is_excluded_from_player_result(self, test_db):
+        disease_id = ObjectId()
+        nation_id = ObjectId()
+        test_db["diseases"].insert_one({
+            "_id": disease_id, "name": "Crimson Rot", "job_death_chance": 1.0,
+        })
+        test_db["nations"].insert_one({"_id": nation_id, "name": "Botland", "temperament": "Aggressive"})
+        test_db["pops"].insert_one({"nation": str(nation_id), "diseases": [str(disease_id)]})
+
+        with _patch_mongo(test_db), patch("helpers.tick_helpers.random.random", return_value=0.0):
+            result, player_result = th.disease_job_death_tick([], [], {}, pending=[])
+
+        assert "Botland: 1" in result  # still in the full/admin summary
+        assert player_result == ""     # but not the player one
+
+    def test_mixed_player_and_ai_deaths_only_report_the_player_share(self, test_db):
+        disease_id = ObjectId()
+        player_nation = ObjectId()
+        ai_nation = ObjectId()
+        test_db["diseases"].insert_one({
+            "_id": disease_id, "name": "Crimson Rot", "job_death_chance": 1.0,
+        })
+        test_db["nations"].insert_many([
+            {"_id": player_nation, "name": "Alphaland", "temperament": "Player"},
+            {"_id": ai_nation, "name": "Betaland", "temperament": "Aggressive"},
+        ])
+        test_db["pops"].insert_many([
+            {"nation": str(player_nation), "diseases": [str(disease_id)]},
+            {"nation": str(player_nation), "diseases": [str(disease_id)]},
+            {"nation": str(ai_nation), "diseases": [str(disease_id)]},
+        ])
+
+        with _patch_mongo(test_db), patch("helpers.tick_helpers.random.random", return_value=0.0):
+            result, player_result = th.disease_job_death_tick([], [], {}, pending=[])
+
+        assert "3 pop(s) died" in result
+        assert "Alphaland: 2" in player_result
+        assert "Betaland" not in player_result
+        assert "2 pop(s) died" in player_result
 
 
 class TestCharacterTickIsPlayerRelevant:
@@ -349,6 +412,40 @@ class TestNationTechTickWindfallSplit:
             full_result, windfall_result = th.nation_tech_tick(old_nation, new_nation, {})
         assert "Testland has researched Bronze Working" in full_result
         assert windfall_result == ""  # no resource_windfall_on_tech_researched set
+
+    def test_unlocks_when_a_cost_drop_alone_meets_prior_investment(self, test_db):
+        """Regression: a tech whose invested total already meets/exceeds a
+        REDUCED cost must unlock even on a tick where the player isn't
+        investing anything new in it (investing == 0) — e.g. after
+        nation_tech_cost_reduction_tick's gradual decrements, or any other
+        cost-modifier change, brings cost down to what was already put in
+        earlier. Previously the unlock check only ran inside the
+        `investing > 0` branch, so this case was silently never checked."""
+        old_nation = {
+            "name": "Testland",
+            "technologies": {"bronze_working": {"investing": 0, "invested": 10, "cost": 10}},
+            "resource_production": {}, "resource_consumption": {},
+        }
+        new_nation = dict(old_nation)
+        with patch("helpers.tick_helpers.json_data", {"tech": {"bronze_working": {"display_name": "Bronze Working", "cost": 20}}}):
+            full_result, windfall_result = th.nation_tech_tick(old_nation, new_nation, {})
+        assert "Testland has researched Bronze Working" in full_result
+        assert new_nation["technologies"]["bronze_working"]["researched"] is True
+
+    def test_already_researched_tech_is_not_re_processed_when_investing_is_zero(self, test_db):
+        """An already-researched tech with investing == 0 must not be
+        re-evaluated (and must not re-fire its "has researched" line or
+        windfall) just because the unlock check now runs unconditionally."""
+        old_nation = {
+            "name": "Testland",
+            "technologies": {"bronze_working": {"investing": 0, "invested": 10, "cost": 10, "researched": True}},
+            "resource_production": {}, "resource_consumption": {},
+        }
+        new_nation = dict(old_nation)
+        with patch("helpers.tick_helpers.json_data", {"tech": {"bronze_working": {"display_name": "Bronze Working", "cost": 10}}}):
+            full_result, windfall_result = th.nation_tech_tick(old_nation, new_nation, {})
+        assert full_result == ""
+        assert windfall_result == ""
 
     def test_windfall_line_appears_in_both_full_and_windfall_results(self, test_db):
         old_nation = {

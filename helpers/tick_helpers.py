@@ -1135,10 +1135,21 @@ def tick(form_data):
         for tick_function_label, tick_function in NATION_CROSS_TICK_FUNCTIONS.items():
             if f"run_{tick_function_label}" in form_data:
                 _log_tick_step(tick_function_label)
-                result = _dispatch(
+                _raw_result = _dispatch(
                     tick_function, pending, old_nations, new_nations, nation_schema,
                     pending_tiles=pending_tiles, world_city_coords=ai_world_city_coords,
                 )
+                # Disease Job Death Tick returns (full_result, player_result) —
+                # see its own docstring. Every other cross-tick function keeps
+                # returning the one string it always has, which never reaches
+                # player_tick_summary (these are global/admin-facing events,
+                # not nation-specific ones a player would expect in their own
+                # summary).
+                if tick_function_label == "Disease Job Death Tick":
+                    result, player_result = _raw_result
+                    player_tick_summary += player_result
+                else:
+                    result = _raw_result
                 full_tick_summary += result
 
 
@@ -2843,10 +2854,17 @@ def nation_tech_tick(old_nation, new_nation, schema):
         if value.get("investing", 0) > 0:
             value["invested"] = value.get("invested", 0) + value.get("investing", 0)
             value["investing"] = 0
+        # Checked every tick, independent of whether investing>0 this tick:
+        # a tech's cost can drop below what was already invested in an
+        # earlier tick (e.g. nation_tech_cost_reduction_tick's gradual
+        # decrements, or any other cost-modifier change) without the
+        # player adding anything new this tick — that must still unlock
+        # it, not silently wait for them to invest again.
+        if not value.get("researched", False):
             _tech_def = json_tech_data.get(tech, {})
             _cat_mod = (old_nation.get("technology_category_cost_modifiers", {}) or {}).get((_tech_def.get("type") or "").lower(), 0)
             cost = value.get("cost", _tech_def.get("cost", 0) + old_nation.get("technology_cost_modifier", 0) + _cat_mod)
-            if value["invested"] >= cost:
+            if value.get("invested", 0) >= cost:
                 value["researched"] = True
                 display = json_tech_data.get(tech, {}).get("display_name", tech)
                 result += f"{name} has researched {display}.\n"
@@ -3885,11 +3903,21 @@ def disease_job_death_tick(_old_nations, _new_nations, _schema, pending=None):
     A pop carrying 2+ death-chance diseases only gets queued for removal
     once per tick (already_queued), even though it's found again in a later
     disease's loop iteration — otherwise the same pop could be queued twice
-    in one pass."""
+    in one pass.
+
+    Returns (full_result, player_result): this runs once for the whole
+    batch rather than per-nation, so there's no single old_nation/new_nation
+    pair for tick()'s usual player-attribution check to key off of. Instead,
+    player_result is built directly here — the same breakdown lines as
+    full_result, but with each disease's nation breakdown (and death count)
+    restricted to nations currently temperament=="Player", and omitted
+    entirely for a disease that killed no player nation's pops this tick.
+    Mirrors nation_tech_tick's (full_result, windfall_result) split."""
     result = ""
+    player_result = ""
     diseases = list(mongo.db.diseases.find({"job_death_chance": {"$gt": 0}}))
     if not diseases:
-        return ""
+        return "", ""
 
     already_queued = set()
 
@@ -3948,6 +3976,7 @@ def disease_job_death_tick(_old_nations, _new_nations, _schema, pending=None):
             # nation's pop loss was effectively invisible in the tick
             # summary, discoverable only by manually diffing pop counts.
             nation_names = {}
+            nation_temperaments = {}
             nation_object_ids = []
             for nid_str in died_by_nation_id:
                 try:
@@ -3955,15 +3984,31 @@ def disease_job_death_tick(_old_nations, _new_nations, _schema, pending=None):
                 except Exception:
                     continue
             if nation_object_ids:
-                for n in mongo.db.nations.find({"_id": {"$in": nation_object_ids}}, {"name": 1}):
-                    nation_names[str(n["_id"])] = n.get("name", "Unknown")
+                for n in mongo.db.nations.find(
+                    {"_id": {"$in": nation_object_ids}}, {"name": 1, "temperament": 1}
+                ):
+                    nid = str(n["_id"])
+                    nation_names[nid] = n.get("name", "Unknown")
+                    nation_temperaments[nid] = n.get("temperament", "None")
             breakdown = ", ".join(
                 f"{nation_names.get(nid, 'Unknown Nation')}: {count}"
                 for nid, count in died_by_nation_id.items()
             )
             result += f"{disease_name}: {died} pop(s) died from job death chance ({breakdown}).\n"
 
-    return result
+            player_died_by_nation_id = {
+                nid: count for nid, count in died_by_nation_id.items()
+                if nation_temperaments.get(nid) == "Player"
+            }
+            if player_died_by_nation_id:
+                player_died = sum(player_died_by_nation_id.values())
+                player_breakdown = ", ".join(
+                    f"{nation_names.get(nid, 'Unknown Nation')}: {count}"
+                    for nid, count in player_died_by_nation_id.items()
+                )
+                player_result += f"{disease_name}: {player_died} pop(s) died from job death chance ({player_breakdown}).\n"
+
+    return result, player_result
 
 def _forced_flee_destination_for_region(region_id):
     """If the region has a "Forced Flee Destination" modifier, return the

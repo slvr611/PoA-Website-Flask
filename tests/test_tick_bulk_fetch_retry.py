@@ -40,7 +40,7 @@ class TestTickNationsBulkFetchRetriesOnTransientFailure:
         # since archive_old_changes chains .sort().limit().allow_disk_use()
         # off find()'s result (a real pymongo cursor supports that; a bare
         # list doesn't).
-        fake_mongo.db.changes.find.return_value.sort.return_value.limit.return_value.allow_disk_use.return_value = []
+        fake_mongo.db.changes.find.return_value.sort.return_value.limit.return_value.allow_disk_use.return_value.max_time_ms.return_value = []
 
         original_nations_db = category_data["nations"]["database"]
         category_data["nations"]["database"] = fake_nation_db

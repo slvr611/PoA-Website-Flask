@@ -658,6 +658,30 @@ def get_nation_connected_tiles(nation_name):
     return visited
 
 
+def terrain_move_cost(terrain_entry, impassable=9999):
+    """Cost to cross one tile of this terrain, for any movement-cost Dijkstra
+    (admin range, trade distance). When a terrain defines both a land cost
+    (speed_cost) and a naval one (naval_speed_cost) — e.g. river, crossable
+    either by road or by boat — the cheaper of the two applies; a tile isn't
+    harder to cross than its easiest practical route over it. Terrain with
+    neither cost set (e.g. "disconnected", or water with no route/portal) is
+    impassable.
+
+    Shared by compute_admin_range_out_of_range/the "nearby_oor"/ai_expansion
+    Dijkstras below and field_calculations.py's admin-range reachability
+    check, and mirrored (not shared — different language) by
+    helpers/trade_route_helpers.py's _terrain_move_costs and by
+    static/js/hex-map.js's TERRAIN_MOVE_COST seed + loadConfig() — see
+    tests/test_admin_range_parity.py."""
+    costs = [c for c in (terrain_entry.get("speed_cost"), terrain_entry.get("naval_speed_cost")) if c]
+    return min(costs) if costs else impassable
+
+
+def terrain_move_cost_table(terrain_data, impassable=9999):
+    """{terrain_key: terrain_move_cost(...)} for every terrain in terrain_data."""
+    return {k: terrain_move_cost(v, impassable) for k, v in terrain_data.items()}
+
+
 def route_cost_reduction(tile):
     """Movement-cost reduction granted by a route on this tile.
     Tier 3 routes reduce entry cost by 2; tier 2 routes by 1 (minimum cost 1).
@@ -703,10 +727,7 @@ def compute_admin_range_out_of_range(nation_name, admin, nomadic=False, all_tile
     limit = admin * (8 if nomadic else 4)
 
     terrain_data = json_data.get("terrains", {})
-    move_cost = {
-        k: v.get("speed_cost") or v.get("naval_speed_cost") or IMPASSABLE
-        for k, v in terrain_data.items()
-    }
+    move_cost = terrain_move_cost_table(terrain_data, IMPASSABLE)
 
     if all_tiles is None:
         # Cached so the full tile fetch only happens once per Flask request,
@@ -932,10 +953,7 @@ def select_passive_expansion_tiles(nation, all_tiles=None):
 
     # Build terrain cost and portal maps for Dijkstra
     terrain_data       = _json_data.get("terrains", {})
-    terrain_move_costs = {
-        k: v.get("speed_cost") or v.get("naval_speed_cost") or 9999
-        for k, v in terrain_data.items()
-    }
+    terrain_move_costs = terrain_move_cost_table(terrain_data)
     portal_map = {}
     for t in all_tiles:
         p = t.get("portal")

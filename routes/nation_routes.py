@@ -124,6 +124,16 @@ def _reconcile_district_upgrades(dist, live_upgrades):
         dist["upgrades"] = live_upgrades
 
 
+def _deserialize_district_upgrades(dist):
+    """Parse a submitted district's `upgrades` field back from the JSON
+    string DistrictDict's hidden input carries into a list, in place."""
+    if isinstance(dist.get('upgrades'), str):
+        try:
+            dist['upgrades'] = json.loads(dist['upgrades'])
+        except (json.JSONDecodeError, TypeError):
+            dist['upgrades'] = []
+
+
 def _restore_live_district_upgrades(form_data, nation):
     """Guard against reverting upgrades purchased since the edit page loaded,
     without discarding a deliberate checkbox toggle made in this submission.
@@ -1032,13 +1042,13 @@ def nation_edit_request(item_ref):
     # Reset Concessions button: pay the cleared demands into the stockpile
     _apply_paid_concessions(form_data, nation)
 
-    # Deserialize upgrades JSON strings back to lists for each district
+    # Deserialize upgrades JSON strings back to lists for each district,
+    # including imperial_district (same DistrictDict shape, submitted the
+    # same way, but not wrapped in a list).
     for dist in form_data.get('districts', []):
-        if isinstance(dist.get('upgrades'), str):
-            try:
-                dist['upgrades'] = json.loads(dist['upgrades'])
-            except (json.JSONDecodeError, TypeError):
-                dist['upgrades'] = []
+        _deserialize_district_upgrades(dist)
+    if isinstance(form_data.get('imperial_district'), dict):
+        _deserialize_district_upgrades(form_data['imperial_district'])
 
     _restore_live_district_upgrades(form_data, nation)
 
@@ -1125,13 +1135,13 @@ def nation_edit_approve(item_ref):
     # Reset Concessions button: pay the cleared demands into the stockpile
     _apply_paid_concessions(form_data, nation)
 
-    # Deserialize upgrades JSON strings back to lists for each district
+    # Deserialize upgrades JSON strings back to lists for each district,
+    # including imperial_district (same DistrictDict shape, submitted the
+    # same way, but not wrapped in a list).
     for dist in form_data.get('districts', []):
-        if isinstance(dist.get('upgrades'), str):
-            try:
-                dist['upgrades'] = json.loads(dist['upgrades'])
-            except (json.JSONDecodeError, TypeError):
-                dist['upgrades'] = []
+        _deserialize_district_upgrades(dist)
+    if isinstance(form_data.get('imperial_district'), dict):
+        _deserialize_district_upgrades(form_data['imperial_district'])
 
     _restore_live_district_upgrades(form_data, nation)
 
@@ -1359,6 +1369,50 @@ def purchase_district_upgrade(nation_name, instance_id, upgrade_key):
     )
 
     return jsonify({"ok": True, "upgrade_key": upgrade_key})
+
+
+@nation_routes.route("/nations/item/<path:nation_name>/wonders/<wonder_id>/toggle_active", methods=["POST"])
+def toggle_wonder_active(nation_name, wonder_id):
+    """Lets a wonder's owning nation turn its effects on/off without giving
+    up ownership of it -- the same idea as a character unequipping an
+    artifact (see _modifier_source_active in field_calculations.py, which
+    both share). This IS a player-facing action: unlike toggle_tech_researched
+    below, it's free and fully reversible, so it applies instantly like
+    purchase_district_upgrade above instead of going through the
+    request_change/approve_change audit flow."""
+    nation = mongo.db.nations.find_one({"name": nation_name})
+    if not nation:
+        return jsonify({"error": "Nation not found"}), 404
+
+    if not _is_nation_owner_or_admin(str(nation["_id"])):
+        return jsonify({"error": "Unauthorized"}), 403
+
+    try:
+        wonder_obj_id = ObjectId(wonder_id)
+    except Exception:
+        return jsonify({"error": "Invalid wonder id"}), 400
+
+    wonder = mongo.db.wonders.find_one({"_id": wonder_obj_id})
+    if not wonder or str(wonder.get("owner_nation", "")) != str(nation["_id"]):
+        return jsonify({"error": "Wonder not found"}), 404
+
+    new_active = not wonder.get("active", True)
+    mongo.db.wonders.update_one({"_id": wonder_obj_id}, {"$set": {"active": new_active}})
+    wonder["active"] = new_active
+
+    # Wonder modifiers are read live from the wonders collection at
+    # calculation time (collect_external_requirements), never copied onto
+    # the nation document -- so without this cascade, the nation's own
+    # CACHED fields (and its ruling characters') would keep showing the old
+    # totals until something else happened to trigger a recalculation (next
+    # tick, an unrelated edit). Same cascade every change-approval flow uses.
+    from helpers.change_helpers import _dispatch_propagate_updates
+    _dispatch_propagate_updates(
+        "wonders", wonder_obj_id, wonder,
+        reason=f"Wonder '{wonder.get('name', '')}' active toggle",
+    )
+
+    return jsonify({"ok": True, "active": new_active})
 
 
 def _is_non_player_admin_or_admin():

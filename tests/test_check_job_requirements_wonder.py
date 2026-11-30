@@ -62,3 +62,26 @@ class TestCheckJobRequirementsWonder:
         with _patched_wonders(wonders):
             result = check_job_requirements(target, job_details, {})
         assert result is False
+
+    def test_owned_but_toggled_inactive_wonder_does_not_meet_requirement(self):
+        """A wonder the nation owns but has switched off (same idea as an
+        unequipped artifact) shouldn't satisfy a job's "requires wonder"
+        prerequisite either."""
+        target = {"_id": "nation123", "districts": [], "region": ""}
+        job_details = {"requirements": {"wonder": ["Grand Archive"]}}
+        wonders = _FakeWondersDB([
+            {"name": "Grand Archive", "owner_nation": "nation123", "active": False}
+        ])
+        with _patched_wonders(wonders):
+            result = check_job_requirements(target, job_details, {})
+        assert result is False
+
+    def test_owned_and_explicitly_active_wonder_meets_requirement(self):
+        target = {"_id": "nation123", "districts": [], "region": ""}
+        job_details = {"requirements": {"wonder": ["Grand Archive"]}}
+        wonders = _FakeWondersDB([
+            {"name": "Grand Archive", "owner_nation": "nation123", "active": True}
+        ])
+        with _patched_wonders(wonders):
+            result = check_job_requirements(target, job_details, {})
+        assert result is True

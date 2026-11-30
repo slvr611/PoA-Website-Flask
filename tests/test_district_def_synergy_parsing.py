@@ -95,3 +95,57 @@ class TestDistrictAdapterSynergyMatchingAgainstLiveNodeData:
         never activated for anyone, on any stone-node tile, game-wide."""
         mods = self._collect(["wood", " stone"])
         assert mods.get("stability_gain_chance", 0) == 0
+
+
+class TestNomadicSynergyMatchesAnywhereInTerritory:
+    """Nomads have no fixed city grid tying a district to the one tile it
+    happens to sit on — every other node-activation rule already treats a
+    nomad's whole territory as one resource pool, so a district synergy
+    bonus must apply as long as the required resource exists ANYWHERE in
+    territory, not only on this district's own tile."""
+
+    def _collect(self, law_totals, territory_node_counts):
+        from unittest.mock import patch, MagicMock
+        from calculations.source_adapters import DistrictAdapter
+
+        fake_dd = {
+            "key": "courthouse",
+            "display_name": "Courthouse",
+            "modifiers": [],
+            "synergies": [{
+                "requirement": "stone",
+                "modifiers": [{"modifier_type": "stability_gain_chance", "value": 0.15, "scope": "nation_self"}],
+                "node_active": True,
+            }],
+        }
+        mock_mongo = MagicMock()
+        mock_mongo.db.district_defs.find.return_value = [fake_dd]
+        target = {
+            "name": "Test Nomads",
+            "districts": [{"def_key": "courthouse", "_id": "d1"}],
+            # Note: no entry for "d1" in district_node_map — this district
+            # is NOT sitting on a stone node tile itself.
+            "_calc_cache": {"district_node_map": {}, "territory_node_counts": territory_node_counts},
+        }
+        with patch("calculations.field_calculations.mongo", mock_mongo):
+            contributions = DistrictAdapter.collect(target, {"properties": {}}, {}, law_totals, {})
+        merged = {}
+        for c in contributions:
+            for k, v in c.modifiers.items():
+                merged[k] = merged.get(k, 0) + v
+        return merged
+
+    def test_nomad_gets_the_bonus_from_a_stone_node_elsewhere_in_territory(self):
+        mods = self._collect({"nomadic": 1}, {"stone": 3, "wood": 1})
+        assert mods.get("stability_gain_chance") == 0.15
+
+    def test_non_nomad_does_not_get_the_bonus_without_being_on_the_node(self):
+        """Control: the same territory-wide stone node must NOT grant the
+        bonus to a non-nomadic nation — its district genuinely isn't on
+        that node, so the per-tile rule still applies to it."""
+        mods = self._collect({"nomadic": 0}, {"stone": 3, "wood": 1})
+        assert mods.get("stability_gain_chance", 0) == 0
+
+    def test_nomad_gets_nothing_when_the_resource_is_absent_from_territory(self):
+        mods = self._collect({"nomadic": 1}, {"wood": 1})
+        assert mods.get("stability_gain_chance", 0) == 0

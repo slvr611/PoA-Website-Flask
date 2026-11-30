@@ -934,16 +934,34 @@
 					</div>
 				</div>
 			{% endif %}
+			{#- Recruitment cost after discounts (calculate_unit_details stores it as
+			    {"money": X}, or {} when the unit has none). Right-click shows the
+			    base cost and each discount's origin (recruitment_cost_breakdown). -#}
+			{%- macro recruit_cost_cell(details) -%}
+				{%- set _rc = (details.get("recruitment_cost") or {}).get("money") -%}
+				{%- set _rc_bd = details.get("recruitment_cost_breakdown") -%}
+				{%- if _rc is not none and _rc_bd -%}
+					{%- set _base_rc = (details.get("base_recruitment_cost") or {}).get("money", _rc) -%}
+					<td class="unit-stat-cell context-tooltip{% if _rc != _base_rc %} unit-stat-modified{% endif %}"
+						data-tooltip-title="Recruitment Cost"
+						data-breakdown='{{ _rc_bd | tojson }}'>${{ _rc|int if _rc == _rc|int else _rc }}</td>
+				{%- elif _rc is not none -%}
+					<td class="unit-stat-cell">${{ _rc|int if _rc == _rc|int else _rc }}</td>
+				{%- else -%}
+					<td class="unit-stat-cell unit-stat-na">—</td>
+				{%- endif -%}
+			{%- endmacro -%}
 			{% if editable %}
 				<div class="table-wrapper">
 					{%- macro unit_edit_table(unit_details, form_units) %}
 					<table class="kh-table">
-						<thead><tr><th>Unit</th><th>Unit Count</th><th>Upkeep</th></tr></thead>
+						<thead><tr><th>Unit</th><th>Unit Count</th><th>Recruitment Cost</th><th>Upkeep</th></tr></thead>
 						<tbody>
 							{% for unit, details in unit_details.items() %}
 								<tr>
 									<td>{{ details.display_name }}</td>
 									<td>{{ form_units[unit] }}</td>
+									{{ recruit_cost_cell(details) }}
 									<td>{% if details.upkeep is defined %}{% for resource, cost in details.upkeep.items() %}{{ resource }}: {{ cost }}<br>{% endfor %}{% endif %}</td>
 								</tr>
 							{% endfor %}
@@ -993,6 +1011,7 @@
 								<th>Speed</th>
 								<th>Armor</th>
 								<th>Strength</th>
+								<th>Cost</th>
 								<th>Upkeep</th>
 							</tr>
 						</thead>
@@ -1015,6 +1034,7 @@
 									{{ stat_cell(s, b, "speed", bd) }}
 									{{ stat_cell(s, b, "armor", bd) }}
 									<td class="unit-stat-cell" title="Combat power from stats alone (no cost/upkeep) -- same per-stat weights as the unit creator">{{ calculate_unit_strength(s, unit.get("melee", False), unit.get("cavalry", False), unit.get("ranged", False), unit.get("is_support", False)) }}</td>
+									{{ recruit_cost_cell(unit) }}
 									<td>
 										{% for resource, cost in unit.get("upkeep", {}).items() %}
 											{{ resource }}: {{ cost }}<br>
@@ -1509,6 +1529,7 @@
 				{% if nation.get("empire", False) %}
 					<h3>Imperial District</h3>
 					<div class="district-slot">
+						{{ form.imperial_district.form.item_id() }}
 						{{ form.imperial_district.form.type.label }}: {{ form.imperial_district.form.type(class="form-control") }}
 						{{ form.imperial_district.form.node() }}
 					</div>
@@ -1731,6 +1752,7 @@
 									<th>Node</th>
 									<th>Era Created</th>
 									<th>Legacy Status</th>
+									<th>Active</th>
 								</tr>
 							</thead>
 							<tbody>
@@ -1760,6 +1782,14 @@
 										<td>{{ wonder["era_created"] }}</td>
 
 										<td>{{ wonder["legacy_status"] }}</td>
+
+										<td>
+											{% if user_is_owner or (g.user and g.user.get('is_admin')) %}
+												<button type="button" class="pill-btn pill-btn-sm wonder-active-toggle" data-wonder-id="{{ wonder['_id'] }}" data-nation-name="{{ nation.name }}" data-active="{{ 'true' if wonder.get('active', True) else 'false' }}">{{ 'Active' if wonder.get('active', True) else 'Inactive' }}</button>
+											{% else %}
+												{{ 'Active' if wonder.get('active', True) else 'Inactive' }}
+											{% endif %}
+										</td>
 									</tr>
 								{% endfor %}
 							</tbody>
@@ -3015,6 +3045,40 @@
     if (hashTab && document.querySelector('.tab-bar .tab-btn[data-tab="' + hashTab + '"]')) {
         activateTab(hashTab);
     }
+})();
+</script>
+
+<script>
+(function() {
+    // Event delegation: works for every wonder row without a per-button
+    // listener, and still works if the table is re-rendered later.
+    document.addEventListener('click', async function(e) {
+        const btn = e.target.closest('.wonder-active-toggle');
+        if (!btn) return;
+        const wonderId = btn.dataset.wonderId;
+        const nationName = btn.dataset.nationName;
+        btn.disabled = true;
+        const originalText = btn.textContent;
+        btn.textContent = '…';
+        try {
+            const res = await fetch('/nations/item/' + encodeURIComponent(nationName) + '/wonders/' + encodeURIComponent(wonderId) + '/toggle_active', {
+                method: 'POST',
+            });
+            const data = await res.json();
+            if (!res.ok || data.error) {
+                alert('Error: ' + (data.error || 'Request failed'));
+                btn.textContent = originalText;
+                return;
+            }
+            btn.dataset.active = data.active ? 'true' : 'false';
+            btn.textContent = data.active ? 'Active' : 'Inactive';
+        } catch (err) {
+            alert('Request failed: ' + err.message);
+            btn.textContent = originalText;
+        } finally {
+            btn.disabled = false;
+        }
+    });
 })();
 </script>
 {% endblock %}

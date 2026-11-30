@@ -3,18 +3,18 @@ import heapq
 from collections import deque
 from bson import ObjectId
 from app_core import mongo, category_data, json_data
-from helpers.hex_map_helpers import AXIAL_DIRECTIONS
+from helpers.hex_map_helpers import AXIAL_DIRECTIONS, terrain_move_cost_table
 
 _TERRAIN_IMPASSABLE = 9999
 
 
 def _terrain_move_costs():
-    """Return {terrain_key: land_cost} from terrains.json, impassable for water."""
-    out = {}
-    for key, data in json_data.get("terrains", {}).items():
-        sc = data.get("speed_cost")
-        out[key] = int(sc) if sc else _TERRAIN_IMPASSABLE
-    return out
+    """Return {terrain_key: cost} from terrains.json. A terrain with both a
+    land cost (speed_cost) and a naval one (naval_speed_cost) — e.g. a river,
+    crossable either by road or by boat — uses the cheaper of the two; water
+    with neither a route nor a portal on it stays impassable, same as before.
+    See terrain_move_cost's docstring."""
+    return terrain_move_cost_table(json_data.get("terrains", {}), _TERRAIN_IMPASSABLE)
 
 
 def _nation_move_costs(nation_doc):

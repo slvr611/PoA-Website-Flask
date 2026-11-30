@@ -98,3 +98,36 @@ class TestZeroCountUnitsHiddenByDefaultOnNationViewPage:
         zero_row_pos = html.index("Test Unit Zero")
         tag_pos = html.rindex("<tr", 0, zero_row_pos)
         assert "unit-row-zero-count" in html[tag_pos:zero_row_pos]
+
+
+class TestRecruitmentCostColumnOnNationViewPage:
+    """The read-only unit table shows each unit's base recruitment cost
+    (load_db_units' {"money": X}), or an em dash when it has none."""
+
+    def _row(self, html, name):
+        pos = html.index(name)
+        return html[html.rindex("<tr", 0, pos):html.index("</tr>", pos)]
+
+    def test_cost_header_and_values(self, test_db, monkeypatch, flask_app):
+        details = {
+            "costed": {"display_name": "Costed Unit", "base_stats": {}, "effective_stats": {}, "stat_breakdown": {}, "upkeep": {}, "recruitment_cost": {"money": 150.0}},
+            "free": {"display_name": "Free Unit", "base_stats": {}, "effective_stats": {}, "stat_breakdown": {}, "upkeep": {}, "recruitment_cost": {}},
+        }
+        html = _rendered_nation_page(test_db, monkeypatch, flask_app, details, {"costed": 1, "free": 1})
+        assert "<th>Cost</th>" in html
+        assert "$150<" in self._row(html, "Costed Unit")
+        free_row = self._row(html, "Free Unit")
+        assert "unit-stat-na" in free_row and "$" not in free_row
+
+    def test_discounted_cost_has_breakdown_tooltip(self, test_db, monkeypatch, flask_app):
+        bd = [{"label": "Base", "value": "$200"}, {"label": "Market: X (Militant)", "value": "10% off"}, {"label": "Total", "value": "$180 (10% off)"}]
+        details = {
+            "costed": {"display_name": "Costed Unit", "base_stats": {}, "effective_stats": {}, "stat_breakdown": {}, "upkeep": {},
+                       "recruitment_cost": {"money": 180}, "base_recruitment_cost": {"money": 200}, "recruitment_cost_breakdown": bd},
+        }
+        html = _rendered_nation_page(test_db, monkeypatch, flask_app, details, {"costed": 1})
+        row = self._row(html, "Costed Unit")
+        assert "$180<" in row
+        assert 'data-tooltip-title="Recruitment Cost"' in row
+        assert "unit-stat-modified" in row
+        assert "Market: X (Militant)" in row

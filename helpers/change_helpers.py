@@ -180,20 +180,24 @@ def _normalize_item_ids(data):
     pipeline so that _reconcile_item_ids can match submitted items against
     the stored before_data by their original IDs.
 
+    Promotes ``item_id`` on any dict, not just dicts found inside a list —
+    e.g. nations.imperial_district is a single DistrictDict-shaped
+    sub-document (not wrapped in a list like districts/cities are), and
+    needs the same treatment or its id is silently dropped on every save.
+
     Only call this on data that came from a form submission (i.e. in
     ``request_change``), not on data generated internally (``system_request_change``).
     """
     if isinstance(data, dict):
+        if 'item_id' in data:
+            raw_id = data.pop('item_id')
+            if raw_id:  # only promote non-empty values
+                data['_id'] = raw_id
         for value in data.values():
             _normalize_item_ids(value)
     elif isinstance(data, list):
         for item in data:
-            if isinstance(item, dict):
-                if 'item_id' in item:
-                    raw_id = item.pop('item_id')
-                    if raw_id:  # only promote non-empty values
-                        item['_id'] = raw_id
-                _normalize_item_ids(item)
+            _normalize_item_ids(item)
 
 
 def _ensure_item_ids(data):
@@ -203,8 +207,22 @@ def _ensure_item_ids(data):
     sub-document items receive a stable identity at request time.
     Also replaces empty-string or None _id values (e.g. from unrendered form
     hidden fields) with fresh ids.
+
+    nations.imperial_district gets the same treatment explicitly even though
+    it isn't inside a list (see _normalize_item_ids) — it's the only
+    entity-shaped sub-document field in the schema that stands alone rather
+    than living in an array, so it needs a special case here rather than the
+    generic list handling below. Without a stable id, a placed imperial
+    district can never be matched back to its tile (see
+    routes/hex_map_routes.py's _sync_district_node), so it never properly
+    registers on the map. Only stamped when a type is actually set, so a
+    blank imperial-district slot on a non-empire nation doesn't get a
+    pointless id on every save.
     """
     if isinstance(data, dict):
+        imperial = data.get('imperial_district')
+        if isinstance(imperial, dict) and imperial.get('type') and not imperial.get('_id'):
+            imperial['_id'] = uuid.uuid4().hex[:8]
         for value in data.values():
             _ensure_item_ids(value)
     elif isinstance(data, list):

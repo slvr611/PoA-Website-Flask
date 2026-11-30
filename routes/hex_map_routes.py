@@ -210,7 +210,11 @@ def nation_buildings(nation_name):
     districts = []
     if imp_data:
         label = _district_label(imp_data) or imp_data.get("type", "")
-        entry = {"id": imp_data.get("_id", "imperial"), "type": imp_data.get("type", ""),
+        # Default matches _sync_district_node's own default ("") rather than
+        # a sentinel like "imperial" -- the two need to agree so a nation
+        # whose imperial_district predates _ensure_item_ids stamping a real
+        # id can still round-trip (both sides compare equal on "").
+        entry = {"id": imp_data.get("_id", ""), "type": imp_data.get("type", ""),
                  "display_name": label, "imperial": True}
         if imp_data.get("def_key"):
             entry["def_key"] = imp_data["def_key"]

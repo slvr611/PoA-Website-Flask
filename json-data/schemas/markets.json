@@ -37,12 +37,12 @@
           },
           "Maritime": {
             "bandit_camp_spawn_chance_per_owner_naval_unit": -0.01,
-            "member_naval_unit_discount": -0.1,
+            "member_naval_unit_discount": 0.1,
             "sea_route_cost": -1
           },
           "Militant": {
             "bandit_camp_spawn_chance_per_owner_land_unit": -0.01,
-            "member_land_unit_discount": -0.1,
+            "member_land_unit_discount": 0.1,
             "land_route_cost": -1
           }
         }

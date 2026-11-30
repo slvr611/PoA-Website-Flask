@@ -77,9 +77,17 @@ def archive_old_changes(current_session):
     # hypothetical one. The session_number index above (see
     # app_core.ensure_mongo_indexes) should make this unnecessary once
     # built, but costs nothing when the index already covers the sort.
+    #
+    # max_time_ms: this exact read hung for 1.5+ hours in production with
+    # the index and allow_disk_use already in place and zero further
+    # signal — indistinguishable from "very slow" with no way to tell if
+    # it would ever return. Same bounded-call philosophy as the Mongo pool
+    # wait and S3 client timeouts elsewhere in this incident: turn an
+    # indefinite hang into a catchable, reported failure so the next one
+    # at least produces diagnosable evidence instead of silence.
     docs = list(mongo.db.changes.find(
         {"status": {"$ne": "Pending"}, "session_number": {"$lt": cutoff}}
-    ).sort("session_number", 1).limit(_ARCHIVE_MAX_DOCS_PER_RUN).allow_disk_use(True))
+    ).sort("session_number", 1).limit(_ARCHIVE_MAX_DOCS_PER_RUN).allow_disk_use(True).max_time_ms(300000))
     if not docs:
         return "No changes to archive."
 

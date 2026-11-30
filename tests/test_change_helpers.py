@@ -156,6 +156,58 @@ class TestDeepMerge:
         assert result["quests"][2]["quest_name"] == "Brand New"
 
 
+class TestImperialDistrictItemIds:
+    """_normalize_item_ids / _ensure_item_ids on nations.imperial_district.
+
+    Regression for a reported bug: imperial districts never registered
+    properly on the hex map. Root cause: imperial_district is a single
+    DistrictDict-shaped sub-document (unlike districts/cities, which are
+    lists of them), and both _normalize_item_ids and _ensure_item_ids only
+    ever handled dicts found inside a list — so a placed imperial district
+    could never get (or keep) a stable _id, and routes/hex_map_routes.py's
+    _sync_district_node could never match it back to its tile.
+    """
+
+    def test_normalize_promotes_item_id_on_a_standalone_dict(self):
+        data = {"imperial_district": {"item_id": "abc123", "type": "arsenal"}}
+        ch._normalize_item_ids(data)
+        assert data["imperial_district"] == {"_id": "abc123", "type": "arsenal"}
+
+    def test_normalize_drops_empty_item_id_without_setting_id(self):
+        data = {"imperial_district": {"item_id": "", "type": "arsenal"}}
+        ch._normalize_item_ids(data)
+        assert "_id" not in data["imperial_district"]
+        assert "item_id" not in data["imperial_district"]
+
+    def test_normalize_still_promotes_item_id_inside_a_list(self):
+        # Existing districts/cities-list behavior must be unaffected.
+        data = {"districts": [{"item_id": "d1", "def_key": "mine"}]}
+        ch._normalize_item_ids(data)
+        assert data["districts"][0] == {"_id": "d1", "def_key": "mine"}
+
+    def test_ensure_stamps_a_fresh_id_when_type_is_set(self):
+        data = {"imperial_district": {"type": "arsenal", "node": ""}}
+        ch._ensure_item_ids(data)
+        assert data["imperial_district"]["_id"]
+
+    def test_ensure_does_not_stamp_a_blank_imperial_district(self):
+        # No type set (non-empire nation / unused slot) -- no pointless id.
+        data = {"imperial_district": {"type": "", "node": ""}}
+        ch._ensure_item_ids(data)
+        assert "_id" not in data["imperial_district"]
+
+    def test_ensure_preserves_an_existing_id(self):
+        data = {"imperial_district": {"type": "arsenal", "_id": "keep-me"}}
+        ch._ensure_item_ids(data)
+        assert data["imperial_district"]["_id"] == "keep-me"
+
+    def test_ensure_still_stamps_list_items_without_ids(self):
+        # Existing districts-list behavior must be unaffected.
+        data = {"districts": [{"def_key": "mine"}]}
+        ch._ensure_item_ids(data)
+        assert data["districts"][0]["_id"]
+
+
 class TestDeepCompare:
     """helpers.change_helpers.deep_compare"""
 
