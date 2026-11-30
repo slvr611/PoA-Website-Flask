@@ -150,3 +150,22 @@ class TestResolvePortalLink:
 
         assert result == {"pair_id": "pair-ab"}
         assert tile_b["portal"]["pair_id"] == "pair-ab"
+
+    def test_linking_to_a_partner_tile_that_has_no_document_yet_still_persists(self, test_db):
+        """Regression test for the 2026-11-29 report: "I was able to add one
+        side so it rendered, but the other side never rendered." Most tiles
+        on a large map have never been individually saved (no document at
+        all in hex_map_tiles -- only actively-edited tiles get one), so
+        linking to a never-touched partner is the COMMON case, not an edge
+        case. The old code's bare update_one on the partner tile silently
+        matched zero documents here and wrote nothing."""
+        _tile(test_db, 0, 0)
+        # Deliberately no document at all for (5, 5) — unlike every other
+        # test in this file, which pre-seeds both tiles.
+        p1, p2 = _patch_mongo(test_db)
+        with p1, p2:
+            result = hmr._resolve_portal_link(0, 0, {"link_to": {"q": 5, "r": 5}})
+            partner = test_db["hex_map_tiles"].find_one({"q": 5, "r": 5})
+
+        assert partner is not None, "partner tile document was never created"
+        assert partner["portal"]["pair_id"] == result["pair_id"]

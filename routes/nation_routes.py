@@ -297,6 +297,27 @@ def _fetch_nation_pops_page(nation_id, page, page_size, pops_schema):
     }
 
 
+def _nomad_territory_node_types(nation, hex_tiles=None):
+    """For a nomadic nation, the sorted node resource types anywhere in its
+    territory; None for a non-nomadic nation.
+
+    District cards use this to show synergies the way DistrictAdapter applies
+    them: a nomad's districts aren't tied to a tile, so a synergy is active
+    whenever its required node exists anywhere in territory. hex_tiles, when
+    given, are already-fetched owned tiles with node.resource_type (saves a
+    query on the view page)."""
+    from helpers.ai_decision_helpers import _nation_is_nomadic
+    if not _nation_is_nomadic(nation):
+        return None
+    if hex_tiles is None:
+        types = mongo.db.hex_map_tiles.distinct(
+            "node.resource_type", {"owner": nation.get("name", "")}
+        )
+    else:
+        types = [(t.get("node") or {}).get("resource_type") for t in hex_tiles]
+    return sorted({t for t in types if t and t != "resource"})
+
+
 def _fetch_active_wars_for_nation(nation_id_str):
     """Active wars (session_declared <= current session <= session_ended,
     or still ongoing) this nation is a participant in, each with the
@@ -758,6 +779,7 @@ def nation_item(item_ref):
         all_players=all_players,
         nation_players=nation_players,
         tile_node_map=tile_node_map,
+        nomad_territory_nodes=_nomad_territory_node_types(nation, _hex_tiles),
         nation_disease_rows=nation_disease_rows,
         shared_quest_rows=shared_quest_rows,
         disease_name_map=disease_name_map,
@@ -952,6 +974,7 @@ def _render_nation_edit(item_ref, form=None):
         all_players=all_players,
         nation_players=nation_players,
         active_wars=active_wars,
+        nomad_territory_nodes=_nomad_territory_node_types(nation),
     )
     _r10 = perf_counter()
 

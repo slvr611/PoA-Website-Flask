@@ -279,6 +279,12 @@ class HexMapViewer {
         this.paintRegionMode = null;  // region name, or null
         this.paintRouteMode  = null;  // {owner, tier} or {erase:true}, or null
         this.forbiddenTiles  = new Set();  // "q,r" keys that violate the selected nation's restrictions
+
+        // Portal Link tool — a discrete two-click pick (not a drag-paint
+        // mode like the others above), so it tracks its own "first tile
+        // already picked, waiting for the second" state separately.
+        this.portalLinkMode   = false;  // true while the tool is selected
+        this._portalLinkFirst = null;   // {q, r} of the first tile picked, or null
         this._paintErrorTimer = null;
         this._painting    = false;
         this._midPainting = false;  // middle-mouse unown paint
@@ -1210,6 +1216,14 @@ class HexMapViewer {
             this._drawHex(ctx, x, y, inner, null, '#ffffff', 3);
         }
 
+        // ── Portal Link tool's first pick — stays highlighted (distinct
+        //    color from the plain hover outline above) while waiting for
+        //    the second click, including after panning the map away from it. ──
+        if (this._portalLinkFirst && !this._capturingImage) {
+            const { x, y } = this._axialToPixel(this._portalLinkFirst.q, this._portalLinkFirst.r);
+            this._drawHex(ctx, x, y, inner, 'rgba(255,68,255,0.2)', '#ff44ff', 3.5);
+        }
+
         // ── Nodes (rendered at all zoom levels — just get smaller) ──────────
         const _t5 = performance.now();
         const doNodes       = this.layers.nodes;
@@ -1553,6 +1567,7 @@ class HexMapViewer {
                 this.setPaintNationMode(null);
                 this.setPaintRegionMode(null);
                 this.setPaintNodeMode(null);
+                this.setPortalLinkMode(false);
                 this.canvas.dispatchEvent(new CustomEvent('hexmap:pantool', { bubbles: true }));
             }
             if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
@@ -1656,6 +1671,8 @@ class HexMapViewer {
         this.paintRegionMode = null;
         this.paintRouteMode  = null;
         this.paintNodeMode   = null;
+        this.portalLinkMode   = false;
+        this._portalLinkFirst = null;
         this.forbiddenTiles  = new Set();
         this._hoverTile      = null;
         this._updateCursor();
@@ -1668,6 +1685,8 @@ class HexMapViewer {
         this.paintNationMode = null;
         this.paintRouteMode  = null;
         this.paintNodeMode   = null;
+        this.portalLinkMode   = false;
+        this._portalLinkFirst = null;
         this.forbiddenTiles  = new Set();
         this._hoverTile      = null;
         this._updateCursor();
@@ -1686,6 +1705,8 @@ class HexMapViewer {
         this.paintNationMode = null;
         this.paintRegionMode = null;
         this.paintNodeMode   = null;
+        this.portalLinkMode   = false;
+        this._portalLinkFirst = null;
         this.forbiddenTiles  = new Set();
         this._hoverTile      = null;
         this._updateCursor();
@@ -1698,6 +1719,8 @@ class HexMapViewer {
         this.paintRegionMode = null;
         this.paintRouteMode  = null;
         this.paintNodeMode   = null;
+        this.portalLinkMode   = false;
+        this._portalLinkFirst = null;
         this.forbiddenTiles  = new Set();
         this._hoverTile      = null;
         this._updateCursor();
@@ -1720,9 +1743,29 @@ class HexMapViewer {
         this.paintNationMode = null;
         this.paintRegionMode = null;
         this.paintRouteMode  = null;
+        this.portalLinkMode   = false;
+        this._portalLinkFirst = null;
         this.forbiddenTiles  = new Set();
         this._hoverTile      = null;
         this._updateCursor();
+        this.render();
+    }
+
+    /** Portal Link tool — click one tile, then another, to pair them. Unlike
+     * the drag-paint modes above, this is a discrete two-click pick, so it
+     * doesn't go through _onDown/_paintAt at all; see _onClickWorld. */
+    setPortalLinkMode(enabled) {
+        this.portalLinkMode   = !!enabled;
+        this._portalLinkFirst = null;
+        this.paintMode        = null;
+        this.paintNationMode  = null;
+        this.paintRegionMode  = null;
+        this.paintRouteMode   = null;
+        this.paintNodeMode    = null;
+        this.forbiddenTiles   = new Set();
+        this._hoverTile       = null;
+        this._updateCursor();
+        if (this.portalLinkMode) this._ensurePortalList();  // prefetch so the first click's pick is instant
         this.render();
     }
 
@@ -1736,7 +1779,7 @@ class HexMapViewer {
     }
 
     _updateCursor() {
-        this.canvas.style.cursor = (this.paintMode || this.paintNationMode || this.paintRegionMode || this.paintRouteMode || this.paintNodeMode) ? _PAINT_CURSOR : 'grab';
+        this.canvas.style.cursor = (this.paintMode || this.paintNationMode || this.paintRegionMode || this.paintRouteMode || this.paintNodeMode || this.portalLinkMode) ? _PAINT_CURSOR : 'grab';
     }
 
     _startPan(cx, cy) {
@@ -1802,7 +1845,7 @@ class HexMapViewer {
      * click will affect, visible before you click. Cleared when no paint
      * tool is selected. */
     _updateHoverTile(cx, cy) {
-        const inPaintMode = this.paintMode || this.paintNationMode || this.paintRegionMode || this.paintRouteMode || this.paintNodeMode;
+        const inPaintMode = this.paintMode || this.paintNationMode || this.paintRegionMode || this.paintRouteMode || this.paintNodeMode || this.portalLinkMode;
         if (!inPaintMode) {
             if (this._hoverTile) { this._hoverTile = null; this.render(); }
             return;
@@ -2217,6 +2260,10 @@ class HexMapViewer {
         const { q, r } = this._pixelToAxial(world.x, world.y);
 
         const col = q; const row = r + Math.floor(q / 2);
+        if (this.portalLinkMode && col >= 0 && col < this.cols && row >= 0 && row < this.rows) {
+            this._handlePortalLinkPick(q, r);
+            return;
+        }
         if (col >= 0 && col < this.cols && row >= 0 && row < this.rows) {
             this.selectedTile = { q, r };
             this._showDetails(q, r);
@@ -2233,6 +2280,110 @@ class HexMapViewer {
             this._clearDetails();
         }
         this.render();
+    }
+
+    /** Portal Link tool: records the first click, then resolves the pair on
+     * the second. Mirrors the "Link to" coordinate field's two accepted
+     * contexts (direct edit vs. batch edit mode) but driven by clicks
+     * instead of typed coordinates. */
+    _handlePortalLinkPick(q, r) {
+        if (!this.isAdmin && !this._editMode) return;  // same gate _paintAt uses
+        if (!this._portalLinkFirst) {
+            this._portalLinkFirst = { q, r };
+            this._showPaintError(`Portal link: picked (${q}, ${r}) — click the second tile to link it.`, 8000);
+            this.render();
+            return;
+        }
+        const first = this._portalLinkFirst;
+        this._portalLinkFirst = null;
+        if (first.q === q && first.r === r) {
+            this._showPaintError('A portal cannot be linked to itself — pick a different second tile.');
+            this.render();
+            return;
+        }
+        this._linkPortalPair(first.q, first.r, q, r);
+    }
+
+    async _linkPortalPair(q1, r1, q2, r2) {
+        if (this._editMode) {
+            await this._ensurePortalList();
+
+            const genPairId = () => {
+                if (window.crypto && crypto.randomUUID) return crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+                return Math.random().toString(16).slice(2, 10);
+            };
+            const findPartner = (q, r) => {
+                const entry = (this._portalList || []).find(p => Number(p.q) === q && Number(p.r) === r);
+                return entry && entry.partner ? entry.partner : null;
+            };
+            // Release whichever OLD partner each side of the new pair had —
+            // a tile can only ever have one partner at a time (mirrors
+            // _resolve_portal_link's _clear_partner_of on the server, which
+            // never runs at all for a batch submission, so this queues the
+            // equivalent pending edit(s) up front instead).
+            const clear = (q, r, newPartnerQ, newPartnerR) => {
+                const partner = findPartner(q, r);
+                if (!partner || (partner.q === newPartnerQ && partner.r === newPartnerR)) return null;
+                const pKey = `${partner.q},${partner.r}`;
+                const rawOld = this.tiles.get(pKey);
+                const newTile = { ...(rawOld || { q: partner.q, r: partner.r }), portal: null };
+                this.tiles.set(pKey, newTile);
+                this._recordPendingEdit(pKey, rawOld, newTile);
+                return partner;
+            };
+            const oldPartner1 = clear(q1, r1, q2, r2);
+            const oldPartner2 = clear(q2, r2, q1, r1);
+
+            const newPairId = genPairId();
+            const key1 = `${q1},${r1}`, key2 = `${q2},${r2}`;
+            const raw1 = this.tiles.get(key1), raw2 = this.tiles.get(key2);
+            const new1 = { ...(raw1 || { q: q1, r: r1 }), portal: { pair_id: newPairId } };
+            const new2 = { ...(raw2 || { q: q2, r: r2 }), portal: { pair_id: newPairId } };
+            this.tiles.set(key1, new1);
+            this.tiles.set(key2, new2);
+            this._recordPendingEdit(key1, raw1, new1);
+            this._recordPendingEdit(key2, raw2, new2);
+
+            // Keep our local view of existing pairings in sync so a SECOND
+            // link made later in the same batch session (before submitting)
+            // resolves old partners against this change, not a stale snapshot.
+            if (this._portalList) {
+                const stale = new Set([`${q1},${r1}`, `${q2},${r2}`]);
+                if (oldPartner1) stale.add(`${oldPartner1.q},${oldPartner1.r}`);
+                if (oldPartner2) stale.add(`${oldPartner2.q},${oldPartner2.r}`);
+                this._portalList = this._portalList.filter(p => !stale.has(`${Number(p.q)},${Number(p.r)}`));
+                this._portalList.push({ q: q1, r: r1, pair_id: newPairId, partner: { q: q2, r: r2 } });
+                this._portalList.push({ q: q2, r: r2, pair_id: newPairId, partner: { q: q1, r: r1 } });
+            }
+
+            this._showPaintError(`Portal linked: (${q1}, ${r1}) ↔ (${q2}, ${r2}) — queued, not yet saved.`, 6000);
+            this.render();
+            return;
+        }
+
+        if (!this.isAdmin) return;
+        try {
+            const resp = await fetch(`/api/hex-map/tile/${q1}/${r1}`, {
+                method:  'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body:    JSON.stringify({ portal: { link_to: { q: q2, r: r2 } } }),
+            });
+            if (!resp.ok) {
+                const data = await resp.json().catch(() => ({}));
+                this._showPaintError(data.error || `Link failed (HTTP ${resp.status}).`);
+                return;
+            }
+            // Full reload rather than merging the request payload into
+            // this.tiles: the server resolves {link_to} into the actual
+            // {pair_id} shape (and may clear a stale old partner elsewhere
+            // on the map), so only a fresh fetch is guaranteed accurate.
+            this._portalList = null;
+            await this.loadTiles(null);
+            this._showDetails(q1, r1);
+            this._showPaintError(`Portal linked: (${q1}, ${r1}) ↔ (${q2}, ${r2}).`, 5000);
+        } catch (err) {
+            this._showPaintError(`Link failed: ${err.message}`);
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -304,8 +304,8 @@ class DistrictAdapter:
         # synergy bonus must follow the same rule: for a nomad, it applies
         # as long as the required resource exists ANYWHERE in territory,
         # not only on this specific district's own tile.
-        _is_nomadic = law_totals.get("nomadic", 0) > 0
-        _territory_node_types = set(_cache.get("territory_node_counts", {}).keys()) if _is_nomadic else set()
+        from calculations.field_calculations import nomad_territory_node_types, territory_synergy_applies
+        _territory_node_types = nomad_territory_node_types(target, law_totals)
 
         def synergy_matches(node, requirement):
             if not node:
@@ -317,12 +317,8 @@ class DistrictAdapter:
         def synergy_bonus_applies(node, requirement):
             """Whether the synergy's modifiers (not the separate node-active
             bump, which stays tied to the district's own tile) should apply."""
-            if _is_nomadic:
-                if not _territory_node_types:
-                    return False
-                if isinstance(requirement, list):
-                    return "any" in requirement or bool(_territory_node_types & set(requirement))
-                return requirement == "any" or requirement in _territory_node_types
+            if _territory_node_types is not None:
+                return territory_synergy_applies(requirement, _territory_node_types)
             return synergy_matches(node, requirement)
 
         def get_synergies(dd):

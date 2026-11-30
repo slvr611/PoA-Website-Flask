@@ -2,7 +2,7 @@
 {% from '_modifier_macros.html' import modifier_section, modifier_row with context %}
 
 {#
-  district_card(dd, cur_node, cur_upgrades, editable, form_district, idx, pend_node, nation, district_instance)
+  district_card(dd, cur_node, cur_upgrades, editable, form_district, idx, pend_node, nation, district_instance, territory_nodes)
     dd                – full district-def dict from district_defs_map
     cur_node          – current node key string (empty = none)
     cur_upgrades      – list of unlocked upgrade key strings
@@ -19,21 +19,29 @@
                         supporting lower-tier district (same category) is gone. Omit when dd is
                         just a reference definition with no specific built instance (e.g. the
                         /districts catalog page) — no inactive check is made without it.
+    territory_nodes   – for a NOMADIC nation only: list of node types anywhere in its territory
+                        (routes/nation_routes.py's _nomad_territory_node_types). Nomad districts
+                        aren't tied to a tile, so the map-node tag is hidden and a synergy shows as
+                        active when its required node is anywhere in territory — the same rule
+                        DistrictAdapter.collect applies. Leave none for non-nomads.
 #}
-{% macro district_card(dd, cur_node, cur_upgrades, editable=False, form_district=none, idx=none, pend_node=none, nation=none, district_instance=none) %}
+{% macro district_card(dd, cur_node, cur_upgrades, editable=False, form_district=none, idx=none, pend_node=none, nation=none, district_instance=none, territory_nodes=none) %}
 {% if dd %}
+{% set is_nomad = territory_nodes is not none %}
 {% set inactive_reason = get_district_inactive_reason(nation, district_instance) if (nation and district_instance) else '' %}
 <div class="dc dc--t{{ dd.get('tier', 1) }}{% if inactive_reason %} dc--inactive{% endif %}">
     <header>
         <div>
             <div class="dc-title">{{ dd.get('display_name', dd.get('key', '')) }}</div>
-            <div class="dc-node-tag">Map node:
-                {% if pend_node is not none and pend_node != cur_node %}
-                    <span class="current-value">{{ cur_node or 'unset' }}</span> → <span class="pending-value">{{ pend_node or 'unset' }}</span>
-                {% else %}
-                    {{ cur_node or 'unset' }}
-                {% endif %}
-            </div>
+            {% if not is_nomad %}
+                <div class="dc-node-tag">Map node:
+                    {% if pend_node is not none and pend_node != cur_node %}
+                        <span class="current-value">{{ cur_node or 'unset' }}</span> → <span class="pending-value">{{ pend_node or 'unset' }}</span>
+                    {% else %}
+                        {{ cur_node or 'unset' }}
+                    {% endif %}
+                </div>
+            {% endif %}
         </div>
         <span class="dc-tier-badge">T{{ dd.get('tier', '?') }}</span>
     </header>
@@ -65,11 +73,19 @@
         {% for syn in syns %}
         {% set req = syn.get('requirement','') %}
         {% set req_list = req if (req is iterable and req is not string) else [req] %}
+        {% if is_nomad %}
+        {% set matched_nodes = territory_nodes if 'any' in req_list else (territory_nodes | select('in', req_list) | list) %}
+        {% set is_active = matched_nodes | length > 0 %}
+        {% else %}
+        {% set matched_nodes = [] %}
         {% set is_active = 'any' in req_list or cur_node in req_list %}
+        {% endif %}
         <div class="dc-syn-item">
             <span class="dc-syn-node">{{ req_list | join(', ') | title }}</span>
             {% if is_active %}<span class="dc-syn-active"> ✓ active</span>{% endif %}
-            {% if syn.get('node_active') %}<span class="dc-syn-flag"> (node active)</span>{% endif %}
+            {% if is_nomad and is_active and 'any' not in req_list %}<span class="dc-syn-flag"> (in territory: {{ matched_nodes | join(', ') | title }})</span>{% endif %}
+            {#- Nomads' territory nodes are all active already, so the per-tile node-active bump is moot for them. -#}
+            {% if syn.get('node_active') and not is_nomad %}<span class="dc-syn-flag"> (node active)</span>{% endif %}
             {% for mod in (syn.get('modifiers', []) if syn.get('modifiers') is iterable and syn.get('modifiers') is not mapping else []) %}
             {{ modifier_row(mod, indent=True, dimmed=not is_active, label_color='#99a') }}
             {% endfor %}

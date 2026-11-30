@@ -424,7 +424,7 @@ def calculate_all_fields(target, schema, target_data_type, return_breakdowns=Fal
         # so that scaling modifiers in the tooltip use the same preliminary counts as
         # collect_external_requirements (line 120) did for the actual calculation.
         _sub = perf_counter()
-        nation_tagged_sources = _build_unit_tagged_sources(target, schema, district_details, _district_contributions)
+        nation_tagged_sources = _build_unit_tagged_sources(target, schema, district_details, _district_contributions, law_totals)
         for _rc in _ruler_law_contributions:
             nation_tagged_sources.append({"label": f"Ruling Character Law: {_rc.label}", "modifiers": dict(_rc.modifiers)})
         record_timing("ts_tagged_sources_ms", _sub)
@@ -1058,6 +1058,41 @@ def calculate_district_details(target, schema_properties, modifier_totals, law_t
         district_details[district_type] = copy.deepcopy(district_data)
     return district_details
 
+def nomad_territory_node_types(target, law_totals=None):
+    """Set of node types anywhere in a NOMADIC nation's territory, or None
+    for a non-nomad.
+
+    Nomads have no fixed city grid tying a district to the one tile it sits
+    on, so a district synergy's modifiers apply when the required node exists
+    anywhere in territory (see territory_synergy_applies). Reads the
+    preliminary territory_node_counts from _calc_cache, matching what
+    DistrictAdapter.collect sees. law_totals, when given, is the nomad check
+    (law "nomadic" > 0); otherwise falls back to the cached is_nomadic flag
+    or the government_type law."""
+    if law_totals is not None:
+        nomadic = law_totals.get("nomadic", 0) > 0
+    else:
+        nomadic = bool(target.get("is_nomadic"))
+        if not nomadic:
+            try:
+                laws = category_data["nations"]["schema"]["properties"]["government_type"]["laws"]
+                nomadic = laws.get(target.get("government_type", ""), {}).get("nomadic", 0) > 0
+            except Exception:
+                nomadic = False
+    if not nomadic:
+        return None
+    return set(((target.get("_calc_cache") or {}).get("territory_node_counts") or {}).keys())
+
+
+def territory_synergy_applies(requirement, territory_node_types):
+    """Nomad synergy rule: the requirement is met by any node type in
+    territory ("any" needs at least one node at all)."""
+    if not territory_node_types:
+        return False
+    reqs = requirement if isinstance(requirement, list) else [requirement]
+    return "any" in reqs or bool(territory_node_types & set(reqs))
+
+
 def collect_nation_districts(target, law_totals):
     collected_modifiers = []
 
@@ -1086,12 +1121,21 @@ def collect_nation_districts(target, law_totals):
         imperial_dd = imperial_district_json_data.get(imperial_district_type, {})
         collected_modifiers.append(imperial_dd.get("modifiers", {}))
         node_bonus_applied = False
+        # Nomads: synergy modifiers follow the territory-wide rule (same as
+        # DistrictAdapter.collect); the node-active bump stays tied to the
+        # district's own tile either way.
+        territory_nodes = nomad_territory_node_types(target, law_totals)
         for syn in get_synergies(imperial_dd):
-            if synergy_matches(imperial_district_node, syn.get("requirement", "")):
+            requirement = syn.get("requirement", "")
+            if territory_nodes is not None:
+                bonus_applies = territory_synergy_applies(requirement, territory_nodes)
+            else:
+                bonus_applies = synergy_matches(imperial_district_node, requirement)
+            if bonus_applies:
                 collected_modifiers.append(syn.get("modifiers", {}))
-                if syn.get("node_active", True) and imperial_district_node and not node_bonus_applied:
-                    collected_modifiers.append({imperial_district_node + "_nodes": 1})
-                    node_bonus_applied = True
+            if synergy_matches(imperial_district_node, requirement) and syn.get("node_active", True) and imperial_district_node and not node_bonus_applied:
+                collected_modifiers.append({imperial_district_node + "_nodes": 1})
+                node_bonus_applied = True
         if not node_bonus_applied and imperial_district_node:
             collected_modifiers.append({imperial_district_node + "_nodes": 1})
 
@@ -2295,7 +2339,7 @@ def _collect_external_labeled(target, schema, target_data_type):
     return tagged
 
 
-def _build_unit_tagged_sources(target, schema, district_details, district_contributions=None):
+def _build_unit_tagged_sources(target, schema, district_details, district_contributions=None, law_totals=None):
     """Build a comprehensive list of labeled modifier sources for nation/unit breakdown.
 
     district_contributions: pre-computed SourceContribution list from DistrictAdapter.collect.
@@ -2331,7 +2375,13 @@ def _build_unit_tagged_sources(target, schema, district_details, district_contri
                 tagged.append({"label": tag_label, "modifiers": flat_mods})
 
     # Districts
+    _territory_nodes = nomad_territory_node_types(target, law_totals)
+
     def _synergy_matches(node, requirement):
+        # Whether a synergy's modifiers apply -- territory-wide for nomads,
+        # the district's own tile otherwise (same rule as the calculation).
+        if _territory_nodes is not None:
+            return territory_synergy_applies(requirement, _territory_nodes)
         if not node:
             return False
         if isinstance(requirement, list):

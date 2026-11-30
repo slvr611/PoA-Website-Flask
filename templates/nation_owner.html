@@ -1519,7 +1519,7 @@
 							 data-init-upgrades="{{ cur_upgrades_raw }}">
 							{% set dd_edit = district_defs_map.get(cur_def_key_edit, {}) %}
 							{% if dd_edit %}
-							{{ district_card(dd_edit, cur_node_edit, cur_upgrades_edit, editable=True, idx=idx, nation=nation, district_instance={"def_key": cur_def_key_edit}) }}
+							{{ district_card(dd_edit, cur_node_edit, cur_upgrades_edit, editable=True, idx=idx, nation=nation, district_instance={"def_key": cur_def_key_edit}, territory_nodes=nomad_territory_nodes) }}
 							{% endif %}
 						</div>
 					</div>
@@ -1575,7 +1575,7 @@
 							   as "node → unset" even when the pending change doesn't mention districts at all. #}
 							{% set pend_node = tile_node_map.get("district", {}).get(pd.get("_id", ""), pd.get("node", "")) if pd is not none else cur_node %}
 							{% set node_changed = pd is not none and pend_node != cur_node %}
-							{{ district_card(dd, cur_node, cur_upgrades, pend_node=pend_node if node_changed else none, nation=nation, district_instance=cur) }}
+							{{ district_card(dd, cur_node, cur_upgrades, pend_node=pend_node if node_changed else none, nation=nation, district_instance=cur, territory_nodes=nomad_territory_nodes) }}
 
 						{% elif cur_type %}
 							{# ── Legacy district (inactive) ── #}
@@ -1591,7 +1591,7 @@
 							<div class="district-slot">
 								<div class="empty-slot"><p>Empty Slot {{ i + 1 }}</p></div>
 								<p class="pending-value">→ {{ district_defs_map.get(pd_def_key, {}).get("display_name", pd_def_key) or pd_type or pd_def_key }}</p>
-								{% if pd.get("node") %}<p class="pending-value">Node: {{ pd.node }}</p>{% endif %}
+								{% if pd.get("node") and nomad_territory_nodes is none %}<p class="pending-value">Node: {{ pd.node }}</p>{% endif %}
 							</div>
 							{% else %}
 							<div class="district-slot empty-slot" style="min-width:200px; display:flex; align-items:center; justify-content:center; min-height:80px;">
@@ -1646,9 +1646,11 @@
 									</span>
 								{% endif %}
 							</p>
+							{% if nomad_territory_nodes is none %}
 							<p>
 								Node: {{ pf(cur_imp_node if cur_imp_node else "None", pend_imp_node if pend_imp_node else "None" if imp_node_changed else none) }}
 							</p>
+							{% endif %}
 						</div>
 					{% else %}
 						<div class="district-slot">
@@ -1656,7 +1658,7 @@
 								{% set pend_imp_district = json_data["nation_imperial_districts"].get(pend_imp_type, {}) %}
 								<div class="empty-slot"><p>Empty Slot</p></div>
 								<p class="pending-value">→ {{ pend_imp_district.get("display_name", pend_imp_type) }}</p>
-								{% if pend_imp_node %}
+								{% if pend_imp_node and nomad_territory_nodes is none %}
 									<p class="pending-value">Node: {{ pend_imp_node }}</p>
 								{% endif %}
 							{% else %}
@@ -2292,6 +2294,9 @@
 			const ALL_DISTRICT_DEFS = {{ all_district_defs | tojson | safe }};
 			const DISTRICT_DEFS_MAP = {{ district_defs_map | tojson | safe }};
 			const NATION_TECHNOLOGIES = {{ nation.get("technologies", {}) | tojson | safe }};
+			// Nomads only (null otherwise): node types anywhere in territory -- see
+			// _district_macros.html's territory_nodes for why the card uses these.
+			const NOMAD_TERRITORY_NODES = {{ nomad_territory_nodes | tojson | safe }};
 			const ALL_NATIONS_LIST = {{ bulk_edit_options.nations | tojson | safe }};
 			const VISIBILITY_TARGET_TYPES = [
 				{key: 'all_nations', name: 'All Nations'},
@@ -2418,7 +2423,8 @@
 
 				h += `<header><div>`;
 				h += `<div class="dc-title">${escHtml(dd.display_name || defKey)}</div>`;
-				h += `<div class="dc-node-tag">Map node: ${escHtml(curNode || 'unset')}</div>`;
+				const isNomad = Array.isArray(NOMAD_TERRITORY_NODES);
+				if (!isNomad) h += `<div class="dc-node-tag">Map node: ${escHtml(curNode || 'unset')}</div>`;
 				h += `</div><span class="dc-tier-badge">T${tier}</span></header>`;
 
 				if (dd.image) h += `<div class="dc-image-wrap"><img class="dc-image" src="${escHtml(dd.image)}" alt="${escHtml(dd.display_name||'')}"></div>`;
@@ -2440,11 +2446,16 @@
 					for (const syn of syns) {
 						const req = syn.requirement || '';
 						const reqList = Array.isArray(req) ? req : [req];
-						const isActive = reqList.includes('any') || reqList.includes(curNode);
+						const matched = isNomad
+							? (reqList.includes('any') ? NOMAD_TERRITORY_NODES : NOMAD_TERRITORY_NODES.filter(n => reqList.includes(n)))
+							: [];
+						const isActive = isNomad ? matched.length > 0 : (reqList.includes('any') || reqList.includes(curNode));
 						h += `<div class="dc-syn-item">`;
 						h += `<span class="dc-syn-node">${reqList.map(r => toTitleCaseDc(r)).join(', ')}</span>`;
 						if (isActive) h += `<span class="dc-syn-active"> ✓ active</span>`;
-						if (syn.node_active) h += `<span class="dc-syn-flag"> (node active)</span>`;
+						if (isNomad && isActive && !reqList.includes('any'))
+							h += `<span class="dc-syn-flag"> (in territory: ${matched.map(n => escHtml(toTitleCaseDc(n))).join(', ')})</span>`;
+						if (syn.node_active && !isNomad) h += `<span class="dc-syn-flag"> (node active)</span>`;
 						for (const m of (Array.isArray(syn.modifiers) ? syn.modifiers : []))
 							h += buildDcModifierRow(m, {indent:true, dimmed:!isActive, labelColor:'#99a'});
 						h += `</div>`;

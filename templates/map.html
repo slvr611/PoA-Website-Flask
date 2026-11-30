@@ -91,6 +91,7 @@
                     <option value="">Node…</option>
                     <option value="__erase__">Erase Node</option>
                 </select>
+                <button id="tool-portal-link" class="map-btn" title="Click two tiles to link (or relink) them as a portal pair">Link Portal</button>
                 <span class="map-btn-separator"></span>
                 <span id="edit-mode-count" style="font-size:0.8em;color:var(--text-dim);align-self:center;"></span>
                 <button id="cancel-edit-btn"  class="map-btn" style="background:var(--crit);color:var(--bg-card);" title="Discard all edits and exit edit mode">Cancel</button>
@@ -543,6 +544,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const routeOwnerDL       = document.getElementById('paint-route-owner-datalist');
     const routeTierSelect    = document.getElementById('paint-route-tier');
     const nodeResourceSelect = document.getElementById('paint-node-resource');
+    const portalLinkBtn      = document.getElementById('tool-portal-link');
 
     function _activatePan() {
         if (toolPanBtn)         toolPanBtn.classList.add('active');
@@ -552,7 +554,8 @@ document.addEventListener('DOMContentLoaded', function () {
         if (routeOwnerInput)    { routeOwnerInput.value = ''; routeOwnerInput.classList.remove('active'); }
         if (routeTierSelect)    { routeTierSelect.value  = ''; routeTierSelect.classList.remove('active'); }
         if (nodeResourceSelect) { nodeResourceSelect.value = ''; nodeResourceSelect.classList.remove('active'); }
-        if (hexViewer)          { hexViewer.setPaintMode(null); hexViewer.setPaintNationMode(null); hexViewer.setPaintRegionMode(null); hexViewer.setPaintRouteMode(null, null); hexViewer.setPaintNodeMode(null); }
+        if (portalLinkBtn)      { portalLinkBtn.classList.remove('active'); }
+        if (hexViewer)          { hexViewer.setPaintMode(null); hexViewer.setPaintNationMode(null); hexViewer.setPaintRegionMode(null); hexViewer.setPaintRouteMode(null, null); hexViewer.setPaintNodeMode(null); hexViewer.setPortalLinkMode(false); }
     }
 
     function _tryActivateRoutePaint() {
@@ -566,6 +569,7 @@ document.addEventListener('DOMContentLoaded', function () {
             terrainInput && (terrainInput.value = '') && terrainInput.classList.remove('active');
             nationInput  && (nationInput.value  = '') && nationInput.classList.remove('active');
             regionInput  && (regionInput.value  = '') && regionInput.classList.remove('active');
+            portalLinkBtn && portalLinkBtn.classList.remove('active');
             routeOwnerInput.classList.add('active');
             routeTierSelect.classList.add('active');
             hexViewer.setPaintRouteMode(owner, tier);
@@ -576,6 +580,23 @@ document.addEventListener('DOMContentLoaded', function () {
 
     if (toolPanBtn) {
         toolPanBtn.addEventListener('click', _activatePan);
+    }
+
+    if (portalLinkBtn) {
+        portalLinkBtn.addEventListener('click', () => {
+            if (!hexViewer) return;
+            const turningOn = !portalLinkBtn.classList.contains('active');
+            if (!turningOn) { _activatePan(); return; }
+            toolPanBtn       && toolPanBtn.classList.remove('active');
+            terrainInput     && (terrainInput.value = '', terrainInput.classList.remove('active'));
+            nationInput      && (nationInput.value  = '', nationInput.classList.remove('active'));
+            regionInput      && (regionInput.value  = '', regionInput.classList.remove('active'));
+            routeOwnerInput  && (routeOwnerInput.value = '', routeOwnerInput.classList.remove('active'));
+            routeTierSelect  && (routeTierSelect.value  = '', routeTierSelect.classList.remove('active'));
+            nodeResourceSelect && (nodeResourceSelect.value = '', nodeResourceSelect.classList.remove('active'));
+            portalLinkBtn.classList.add('active');
+            hexViewer.setPortalLinkMode(true);
+        });
     }
 
     // Escape key (fired by viewer via custom event) resets tool UI to Pan
@@ -591,6 +612,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 nationInput && nationInput.classList.remove('active');
                 regionInput && (regionInput.value = '');
                 regionInput && regionInput.classList.remove('active');
+                portalLinkBtn && portalLinkBtn.classList.remove('active');
                 terrainInput.classList.add('active');
                 hexViewer.setPaintNationMode(null);
                 hexViewer.setPaintRegionMode(null);
@@ -618,6 +640,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 terrainInput && terrainInput.classList.remove('active');
                 regionInput  && (regionInput.value = '');
                 regionInput  && regionInput.classList.remove('active');
+                portalLinkBtn && portalLinkBtn.classList.remove('active');
                 nationInput.classList.add('active');
                 hexViewer.setPaintMode(null);
                 hexViewer.setPaintRegionMode(null);
@@ -646,6 +669,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 terrainInput && terrainInput.classList.remove('active');
                 nationInput  && (nationInput.value = '');
                 nationInput  && nationInput.classList.remove('active');
+                portalLinkBtn && portalLinkBtn.classList.remove('active');
                 regionInput.classList.add('active');
                 hexViewer.setPaintMode(null);
                 hexViewer.setPaintNationMode(null);
@@ -707,6 +731,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 regionInput      && (regionInput.value   = '', regionInput.classList.remove('active'));
                 routeOwnerInput  && (routeOwnerInput.value = '', routeOwnerInput.classList.remove('active'));
                 routeTierSelect  && (routeTierSelect.value  = '', routeTierSelect.classList.remove('active'));
+                portalLinkBtn    && portalLinkBtn.classList.remove('active');
                 nodeResourceSelect.classList.add('active');
                 if (hexViewer) hexViewer.setPaintNodeMode(val);
             } else {

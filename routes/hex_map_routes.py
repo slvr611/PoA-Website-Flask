@@ -548,6 +548,36 @@ def _tile_filter(q, r):
     return {"q": {"$in": [q, float(q)]}, "r": {"$in": [r, float(r)]}}
 
 
+def _upsert_tile_fields(q, r, fields):
+    """Write `fields` onto the tile at (q, r), creating its document if one
+    doesn't exist yet and deduping any stale copies — mirrors
+    update_hex_map_tile's own find-or-insert-plus-cleanup logic (lines
+    ~673-682 below) for a tile that isn't the one the request was actually
+    submitted for.
+
+    Needed because a bare update_one silently matches zero documents (no
+    error, nothing written) for any tile that has never been individually
+    saved before — true for most of a large map, where only
+    actively-edited tiles get their own hex_map_tiles document. Without
+    this, _resolve_portal_link's side-effect write to a portal's PARTNER
+    tile would vanish whenever that partner happened to be an
+    untouched tile — exactly the "linked one side, only one side rendered"
+    bug reported 2026-11-29."""
+    existing = mongo.db.hex_map_tiles.find_one(_tile_filter(q, r))
+    doc = dict(fields)
+    doc["q"] = q
+    doc["r"] = r
+    if existing and existing.get("_id"):
+        tile_id = existing["_id"]
+        mongo.db.hex_map_tiles.update_one({"_id": tile_id}, {"$set": doc})
+        mongo.db.hex_map_tiles.delete_many({
+            "q": {"$in": [q, float(q)]}, "r": {"$in": [r, float(r)]},
+            "_id": {"$ne": tile_id},
+        })
+    else:
+        mongo.db.hex_map_tiles.insert_one(doc)
+
+
 def _resolve_portal_link(q, r, portal_field):
     """Resolve the submitted `portal` value into the shape actually stored
     on the tile ({"pair_id": "..."} or None), performing the matching
@@ -602,7 +632,7 @@ def _resolve_portal_link(q, r, portal_field):
 
         import uuid
         new_pair_id = uuid.uuid4().hex[:8]
-        mongo.db.hex_map_tiles.update_one(_tile_filter(target_q, target_r), {"$set": {"portal": {"pair_id": new_pair_id}}})
+        _upsert_tile_fields(target_q, target_r, {"portal": {"pair_id": new_pair_id}})
         return {"pair_id": new_pair_id}
 
     # Defensive fallback for an already-resolved {"pair_id": ...} payload.
