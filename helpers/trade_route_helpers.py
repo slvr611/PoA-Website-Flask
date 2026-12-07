@@ -1,9 +1,17 @@
 import math
 import heapq
+import threading
 from collections import deque
 from bson import ObjectId
 from app_core import mongo, category_data, json_data
 from helpers.hex_map_helpers import AXIAL_DIRECTIONS, terrain_move_cost_table
+
+# Fallback for _current_session's per-request cache when running outside a
+# Flask request context — see that function's docstring. Each tick spawns a
+# fresh background Thread (same pattern as field_calculations.py's
+# _all_titles_thread_cache/_district_defs_thread_cache), so this can never
+# carry a stale value across two different ticks.
+_current_session_thread_cache = threading.local()
 
 _TERRAIN_IMPASSABLE = 9999
 
@@ -447,7 +455,15 @@ def _current_session():
     the lifetime of one Flask request. Callers that don't pass an explicit
     `session` to functions like get_trade_route_resource_net each call this
     independently — measured at 5 separate, otherwise-identical
-    global_modifiers.find_one round trips for a single nation calculation."""
+    global_modifiers.find_one round trips for a single nation calculation.
+
+    Falls back to a thread-local cache outside a request context — the
+    session tick itself runs entirely in a plain background Thread (no
+    Flask request at all), so without this fallback every one of its
+    nations re-paid this same query individually (same bug class already
+    fixed for _get_all_titles/nation_is_undead_horde; see
+    _current_session_thread_cache's module comment for why a
+    fresh-Thread-per-tick makes this safe)."""
     try:
         from flask import g as _g
         cached = getattr(_g, '_current_session_cache', None)
@@ -457,7 +473,12 @@ def _current_session():
         _g._current_session_cache = value
         return value
     except RuntimeError:
-        return _fetch_current_session()
+        cached = getattr(_current_session_thread_cache, 'value', None)
+        if cached is not None:
+            return cached
+        value = _fetch_current_session()
+        _current_session_thread_cache.value = value
+        return value
 
 
 def _fetch_current_session():

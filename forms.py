@@ -699,10 +699,19 @@ class OverallTechDict(Form):
         return cls
     
     def load_form_from_item(self, nation, schema):
-        """Load tech data from nation's techs"""
+        """Load tech data from nation's techs.
 
-        if not nation:
-            return
+        `nation` may be falsy (None/{}) for a brand-new nation that doesn't
+        exist yet — initialize_cost below must still run in that case (with
+        no modifiers, i.e. each tech's plain base cost) rather than being
+        skipped. Skipping it left every tech's `cost` field at its raw
+        WTForms default of 0, which was then submitted and saved verbatim
+        as the new nation's permanent tech cost — making every tech
+        "free" (invested 0 >= cost 0) and causing ALL of them to complete
+        simultaneously, each with its own windfall roll, the first time a
+        real tick ran on that nation.
+        """
+        nation = nation or {}
 
         techs = nation.get("technologies", None)
 
@@ -1524,7 +1533,13 @@ class NationForm(BaseSchemaForm):
             form.load_form_from_item(nation, schema)
         else:
             form = form_class()
-        
+            # No nation yet (the "new nation" form) — the shared/generic
+            # load_form_from_item above is never reached in this branch, but
+            # technologies still needs its per-tech costs initialized (see
+            # OverallTechDict.load_form_from_item's docstring) rather than
+            # left at each field's raw WTForms default of 0.
+            form.technologies.form.load_form_from_item(None, schema)
+
         return form
     
     def populate_linked_fields(self, schema, dropdown_options, item=None):

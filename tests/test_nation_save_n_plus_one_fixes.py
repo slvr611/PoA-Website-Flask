@@ -51,6 +51,22 @@ question, not fixed here):
      with a defensive_pact/military_alliance requirement was silently
      unavailable even with the pact in place. Fixed by projecting both
      nation_1 and nation_2 in both queries.
+
+Follow-up (2026-12-07), found while digging into why this same nation's
+recalculation was still slow after a separate full-map tile-cache fix:
+
+  7. check_unit_requirements's "artifact" requirement branch resolved
+     ruler_ids (characters with ruling_nation_org == this nation) via its
+     own characters.find — "lazily, once per unit check" is misleading:
+     that's once per call to check_unit_requirements, and this function is
+     called once per unit TYPE a nation could recruit, so a nation with
+     several artifact-gated units re-ran the identical query once per unit
+     (measured live on Khanya: 5 characters.find + 5 artifacts.find for 5
+     such units). _build_nation_calc_cache already runs this exact query
+     (ruling_nation_org == nation_id) once per calculate_all_fields call to
+     find the highest ruler charisma, so it now also collects ruler_ids
+     into the returned cache dict, and check_unit_requirements reads that
+     instead of re-querying whenever target["_calc_cache"] has it.
 """
 from unittest.mock import patch
 
@@ -187,6 +203,30 @@ class TestCurrentSessionCachedPerRequest:
 
         assert first == 1
         assert second == 2
+
+    def test_cached_per_thread_outside_a_flask_request(self, monkeypatch):
+        """The session tick never runs inside a Flask request context at
+        all — without a thread-local fallback here, every one of the
+        tick's nations paid for its own global_modifiers.find_one (same
+        bug class already fixed for _get_all_titles/nation_is_undead_horde)."""
+        calls = []
+
+        class _FakeCollection:
+            def find_one(self, *a, **k):
+                calls.append(1)
+                return {"session_counter": 7}
+
+        class _FakeDb:
+            global_modifiers = _FakeCollection()
+
+        monkeypatch.setattr(trh, "mongo", type("M", (), {"db": _FakeDb()})())
+
+        first = trh._current_session()
+        second = trh._current_session()
+
+        assert first == 7
+        assert second == 7
+        assert len(calls) == 1
 
 
 class TestGetAllTitlesCachedPerRequest:
@@ -366,3 +406,126 @@ class TestCheckUnitRequirementsPactBatching:
             meets = fc.check_unit_requirements(target, {"requirements": requirements})
 
         assert meets is False
+
+
+class TestCheckUnitRequirementsArtifactCachesRulerIds:
+    def test_reuses_ruler_ids_from_calc_cache_without_requerying(self, test_db, monkeypatch):
+        from bson import ObjectId
+        target_id = ObjectId()
+        ruler_id = ObjectId()
+        test_db["artifacts"].insert_one({"owner": str(ruler_id), "name": "Crown of Ages", "equipped": True})
+
+        find_calls = []
+        orig_find = test_db["characters"].find
+
+        def _tracked(*a, **k):
+            find_calls.append(a)
+            return orig_find(*a, **k)
+
+        monkeypatch.setattr(test_db["characters"], "find", _tracked)
+
+        with patch.object(fc, "category_data", {
+            "characters": {"database": test_db["characters"]},
+            "artifacts": {"database": test_db["artifacts"]},
+        }):
+            target = {"_id": target_id, "name": "Test Nation", "_calc_cache": {"ruler_ids": [str(ruler_id)]}}
+            meets = fc.check_unit_requirements(target, {"requirements": {"artifact": ["Crown of Ages"]}})
+
+        assert meets is True
+        assert find_calls == [], "ruler_ids should come from _calc_cache, not a fresh characters.find"
+
+    def test_falls_back_to_querying_when_calc_cache_absent(self, test_db):
+        """Callers that don't go through calculate_all_fields's normal
+        nation path (and so never populated _calc_cache) must still work,
+        just without the caching benefit."""
+        from bson import ObjectId
+        target_id = ObjectId()
+        ruler_id = ObjectId()
+        test_db["characters"].insert_one({"_id": ruler_id, "ruling_nation_org": str(target_id)})
+        test_db["artifacts"].insert_one({"owner": str(ruler_id), "name": "Crown of Ages", "equipped": True})
+
+        with patch.object(fc, "category_data", {
+            "characters": {"database": test_db["characters"]},
+            "artifacts": {"database": test_db["artifacts"]},
+        }):
+            target = {"_id": target_id, "name": "Test Nation"}  # no _calc_cache
+            meets = fc.check_unit_requirements(target, {"requirements": {"artifact": ["Crown of Ages"]}})
+
+        assert meets is True
+
+    def test_empty_cached_ruler_ids_is_trusted_not_treated_as_uncached(self, test_db, monkeypatch):
+        """An empty list is a legitimate cached result (nation currently has
+        no ruling characters at all) and must be used as-is rather than
+        mistaken for "nothing cached yet" and re-queried."""
+        from bson import ObjectId
+        target_id = ObjectId()
+
+        find_calls = []
+        orig_find = test_db["characters"].find
+
+        def _tracked(*a, **k):
+            find_calls.append(a)
+            return orig_find(*a, **k)
+
+        monkeypatch.setattr(test_db["characters"], "find", _tracked)
+
+        with patch.object(fc, "category_data", {
+            "characters": {"database": test_db["characters"]},
+            "artifacts": {"database": test_db["artifacts"]},
+        }):
+            target = {"_id": target_id, "name": "Test Nation", "_calc_cache": {"ruler_ids": []}}
+            meets = fc.check_unit_requirements(target, {"requirements": {"artifact": ["Crown of Ages"]}})
+
+        assert meets is False
+        assert find_calls == []
+
+    def test_missing_artifact_still_fails_the_requirement_via_cache(self, test_db, monkeypatch):
+        from bson import ObjectId
+        target_id = ObjectId()
+        ruler_id = ObjectId()
+        # Ruler exists and is cached, but doesn't have the artifact equipped.
+
+        with patch.object(fc, "category_data", {
+            "characters": {"database": test_db["characters"]},
+            "artifacts": {"database": test_db["artifacts"]},
+        }):
+            target = {"_id": target_id, "name": "Test Nation", "_calc_cache": {"ruler_ids": [str(ruler_id)]}}
+            meets = fc.check_unit_requirements(target, {"requirements": {"artifact": ["Crown of Ages"]}})
+
+        assert meets is False
+
+
+class TestBuildNationCalcCacheIncludesRulerIds:
+    def test_ruler_ids_match_characters_ruling_this_nation(self, test_db):
+        from bson import ObjectId
+        nation_id = ObjectId()
+        ruler_id = ObjectId()
+        other_ruler_id = ObjectId()
+        test_db["characters"].insert_many([
+            {"_id": ruler_id, "ruling_nation_org": str(nation_id)},
+            {"_id": other_ruler_id, "ruling_nation_org": str(ObjectId())},
+        ])
+
+        with patch.object(fc, "mongo", type("M", (), {"db": test_db})()), \
+             patch.object(fc, "category_data", {
+                 "pops": {"database": test_db["pops"]},
+                 "characters": {"database": test_db["characters"], "schema": {"properties": {}}},
+                 "races": {"database": test_db["races"]},
+             }):
+            cache = fc._build_nation_calc_cache({"_id": nation_id, "name": "Test Nation"})
+
+        assert cache["ruler_ids"] == [str(ruler_id)]
+
+    def test_empty_when_nation_has_no_rulers(self, test_db):
+        from bson import ObjectId
+        nation_id = ObjectId()
+
+        with patch.object(fc, "mongo", type("M", (), {"db": test_db})()), \
+             patch.object(fc, "category_data", {
+                 "pops": {"database": test_db["pops"]},
+                 "characters": {"database": test_db["characters"], "schema": {"properties": {}}},
+                 "races": {"database": test_db["races"]},
+             }):
+            cache = fc._build_nation_calc_cache({"_id": nation_id, "name": "Test Nation"})
+
+        assert cache["ruler_ids"] == []

@@ -2707,13 +2707,16 @@ class HexMapViewer {
             const isNomadic = this.nationNomadic.get(nationName) || false;
             const limit    = admin * (isNomadic ? 8 : 4);
 
-            // Determine sources: nomadic → capital only; non-nomadic → buildings, fall back to capital
+            // Determine sources: nomadic → capital only; non-nomadic → every
+            // building tile PLUS the capital tile itself (always a source,
+            // even without a building on it — not just a fallback for when
+            // there are no buildings at all). Mirrors
+            // compute_admin_range_out_of_range() in hex_map_helpers.py.
             let sources;
             if (isNomadic) {
                 sources = ownedTiles.filter(t => t.isCapital);
             } else {
-                const buildings = ownedTiles.filter(t => t.hasBuilding);
-                sources = buildings.length > 0 ? buildings : ownedTiles.filter(t => t.isCapital);
+                sources = ownedTiles.filter(t => t.hasBuilding || t.isCapital);
             }
 
             if (sources.length === 0) {

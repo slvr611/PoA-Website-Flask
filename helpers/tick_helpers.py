@@ -2851,6 +2851,18 @@ def nation_tech_tick(old_nation, new_nation, schema):
     windfall_result = ""
     name = old_nation.get("name", "Unknown")
     for tech, value in new_nation["technologies"].items():
+        # A tech retired/renamed by a past tech-tree overhaul (no longer in
+        # json_data["tech"]) is frozen as-is -- never completes, never
+        # grants a windfall. Without this guard, an orphaned entry left at
+        # its old invested/cost values (or, worse, zeroed out by whatever
+        # migration retired it) can satisfy `invested >= cost` forever —
+        # e.g. a wiped-to-0 cost with 0 invested — and every such entry on
+        # the nation would "complete" (with its own windfall roll) the
+        # moment this tick next ran on that nation, looking like a flood of
+        # retroactive windfalls instead of the one for the tech actually
+        # finished this tick. See tests/test_orphaned_tech_frozen.py.
+        if tech not in json_tech_data:
+            continue
         if value.get("investing", 0) > 0:
             value["invested"] = value.get("invested", 0) + value.get("investing", 0)
             value["investing"] = 0

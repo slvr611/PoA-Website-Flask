@@ -80,6 +80,61 @@ class TestArchiveOldChanges:
         assert "NOT deleted" in message
         assert mock_mongo.db.changes.count_documents({"_id": old_change["_id"]}) == 1
 
+    def test_processes_backlog_in_bounded_batches_not_one_giant_read(self, mock_mongo):
+        """Regression test for the 2026-11-30 incident: archive_old_changes
+        used to materialize the ENTIRE eligible backlog as full documents
+        in one Python list before writing/uploading/deleting anything,
+        which coincided with a dyno OOM-restart in production. It must now
+        read/write/upload/delete in bounded chunks of at most
+        ah._ARCHIVE_BATCH_SIZE full documents at a time."""
+        current_session = 20
+        cutoff = current_session - ah.ARCHIVE_AFTER_N_SESSIONS
+
+        n = ah._ARCHIVE_BATCH_SIZE * 2 + 3  # spans 3 batches
+        for _ in range(n):
+            mock_mongo.db.changes.insert_one(self._make_change(session_number=cutoff - 1))
+
+        max_batch_seen = {"n": 0}
+        real_find = mock_mongo.db.changes.find
+
+        def spying_find(filter=None, *args, **kwargs):
+            if filter and "$in" in filter.get("_id", {}):
+                max_batch_seen["n"] = max(max_batch_seen["n"], len(filter["_id"]["$in"]))
+            return real_find(filter, *args, **kwargs)
+
+        with patch("helpers.archive_helpers.mongo", mock_mongo), \
+             patch.object(mock_mongo.db.changes, "find", side_effect=spying_find), \
+             patch("helpers.archive_helpers.upload_to_s3", return_value=(True, "ok")), \
+             patch("builtins.open", MagicMock()), \
+             patch("os.remove"):
+            message = ah.archive_old_changes(current_session)
+
+        assert max_batch_seen["n"] <= ah._ARCHIVE_BATCH_SIZE
+        assert mock_mongo.db.changes.count_documents({}) == 0
+        assert f"Archived {n} changes" in message
+        assert "across 3 file(s)" in message
+
+    def test_a_failed_batch_upload_leaves_earlier_batches_archived(self, mock_mongo):
+        """A crash/upload failure partway through must not undo the
+        batches that already made it to S3 and were deleted -- losing that
+        progress and re-reading/re-uploading them from scratch next time is
+        exactly the cost this batching exists to avoid."""
+        current_session = 20
+        cutoff = current_session - ah.ARCHIVE_AFTER_N_SESSIONS
+        n = ah._ARCHIVE_BATCH_SIZE + 5  # spans 2 batches
+        for _ in range(n):
+            mock_mongo.db.changes.insert_one(self._make_change(session_number=cutoff - 1))
+
+        with patch("helpers.archive_helpers.mongo", mock_mongo), \
+             patch("helpers.archive_helpers.upload_to_s3", side_effect=[(True, "ok"), (False, "S3 down")]), \
+             patch("builtins.open", MagicMock()), \
+             patch("os.remove"):
+            message = ah.archive_old_changes(current_session)
+
+        assert "NOT deleted" in message
+        remaining = mock_mongo.db.changes.count_documents({})
+        assert remaining == 5, "the first batch should be archived+deleted despite the second batch failing"
+
     def test_migration_step_stamps_missing_session_number_as_current_minus_one(self, mock_mongo):
         legacy_change = {
             "_id": ObjectId(), "status": "Approved", "last_modified_time": "2026-01-01 00:00:00",

@@ -4,17 +4,26 @@ from routes import register_routes
 from flask import request, redirect
 from helpers.change_helpers import start_propagation_outbox_worker
 from helpers.ai_review_helpers import start_ai_review_worker
+from helpers.hex_map_helpers import warm_tile_cache_async, enable_shared_tile_cache_file
 
 register_routes(app, mongo, discord)
 
-# Started here (not at change_helpers'/ai_review_helpers' own import time)
-# so scripts, tests, and migrations that import those modules directly
-# never spawn a persistent polling thread — see
-# start_propagation_outbox_worker's docstring. gunicorn (Procfile:
+# Started here (not at change_helpers'/ai_review_helpers'/hex_map_helpers'
+# own import time) so scripts, tests, and migrations that import those
+# modules directly never spawn a persistent polling thread or touch disk
+# for the tile cache file — see start_propagation_outbox_worker's and
+# enable_shared_tile_cache_file's own docstrings. gunicorn (Procfile:
 # --workers=3) imports this module once per worker process, so each runs
 # once per worker; idempotent per-process.
+#
+# enable_shared_tile_cache_file before warm_tile_cache_async so the
+# warm-up fetch itself also populates the shared file — all 3 workers'
+# warm-ups race to do the same fetch at boot, but only the first to finish
+# actually matters; the other two will find the file already warm.
 start_propagation_outbox_worker()
 start_ai_review_worker()
+enable_shared_tile_cache_file()
+warm_tile_cache_async()
 
 @app.before_request
 def before_request():

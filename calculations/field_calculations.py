@@ -225,6 +225,7 @@ def _build_nation_calc_cache(target):
         preliminary_node_counts[rt] = preliminary_node_counts.get(rt, 0) + 1
 
     highest_ruler_charisma = 0
+    ruler_ids = []
     char_schema = category_data.get("characters", {}).get("schema")
     if char_schema and target_id:
         for ruler in category_data["characters"]["database"].find(
@@ -232,6 +233,7 @@ def _build_nation_calc_cache(target):
             {"name": 1, "modifiers": 1, "positive_titles": 1, "negative_titles": 1,
              "strengths": 1, "weaknesses": 1, "age_status": 1, "charisma_cap": 1},
         ):
+            ruler_ids.append(str(ruler["_id"]))
             calc_ruler = calculate_all_fields(ruler, char_schema, "character")
             cha = calc_ruler.get("charisma", 0)
             if cha > highest_ruler_charisma:
@@ -268,6 +270,7 @@ def _build_nation_calc_cache(target):
         "territory_node_counts": preliminary_node_counts,
         "highest_ruler_charisma": highest_ruler_charisma,
         "district_node_map": district_node_map,
+        "ruler_ids": ruler_ids,
     }
 
 def calculate_all_fields(target, schema, target_data_type, return_breakdowns=False, instrumentation=None):
@@ -284,8 +287,17 @@ def calculate_all_fields(target, schema, target_data_type, return_breakdowns=Fal
         target["_calc_cache"] = _build_nation_calc_cache(target)
     record_timing("build_calc_cache_ms", phase_start)
 
+    # Shared within this one calculate_all_fields call between
+    # collect_external_requirements and _collect_external_labeled (reached
+    # via _build_unit_tagged_sources below, or directly for "character")
+    # — both walk the same external_calculation_requirements schema for
+    # the same target, so this skips re-reading the same linked objects a
+    # second time just to re-derive labels instead of totals. See
+    # _memo_linked_find.
+    _link_cache = {}
+
     phase_start = perf_counter()
-    external_modifiers = collect_external_requirements(target, schema, target_data_type)
+    external_modifiers = collect_external_requirements(target, schema, target_data_type, _link_cache=_link_cache)
     record_timing("collect_external_requirements_ms", phase_start)
 
     phase_start = perf_counter()
@@ -424,7 +436,7 @@ def calculate_all_fields(target, schema, target_data_type, return_breakdowns=Fal
         # so that scaling modifiers in the tooltip use the same preliminary counts as
         # collect_external_requirements (line 120) did for the actual calculation.
         _sub = perf_counter()
-        nation_tagged_sources = _build_unit_tagged_sources(target, schema, district_details, _district_contributions, law_totals)
+        nation_tagged_sources = _build_unit_tagged_sources(target, schema, district_details, _district_contributions, law_totals, _link_cache=_link_cache)
         for _rc in _ruler_law_contributions:
             nation_tagged_sources.append({"label": f"Ruling Character Law: {_rc.label}", "modifiers": dict(_rc.modifiers)})
         record_timing("ts_tagged_sources_ms", _sub)
@@ -587,7 +599,7 @@ def calculate_all_fields(target, schema, target_data_type, return_breakdowns=Fal
 
         # Race traits, religion, equipped artifacts (each listed individually),
         # region, and ruler bonuses from the ruled nation.
-        character_tagged_sources.extend(_collect_external_labeled(target, schema, "character"))
+        character_tagged_sources.extend(_collect_external_labeled(target, schema, "character", _link_cache=_link_cache))
     elif target_data_type == "market":
         primary_resource = target.get("primary_resource", "")
         secondary_resource_one = target.get("secondary_resource_one", "")
@@ -2186,11 +2198,17 @@ def _extract_labeled_from_object(obj, required_fields, linked_schema, target_dat
     return result
 
 
-def _collect_external_labeled(target, schema, target_data_type):
+def _collect_external_labeled(target, schema, target_data_type, _link_cache=None):
     """Build labeled tagged sources for all external_calculation_requirements.
 
     Skips 'rulers' and 'primary_race' because those are already handled with
     richer labeling inside _build_unit_tagged_sources.
+
+    _link_cache: optional shared memo dict (see _memo_linked_find) — this
+    function walks the exact same schema-driven linked-collection reads as
+    collect_external_requirements for the exact same target, just to build
+    labels instead of totals, so passing the same cache the caller used
+    there (calculate_all_fields does) skips re-reading them a second time.
 
     Returns [{"label": str, "modifiers": dict}].
     """
@@ -2203,7 +2221,7 @@ def _collect_external_labeled(target, schema, target_data_type):
     try:
         _gml_sd = json_data.get("scope_definitions", {})
         from calculations.source_adapters import _resolve_modifier_type as _rmt_gml
-        for global_mod in mongo.db["global_modifiers"].find():
+        for global_mod in _memo_linked_find(_link_cache, "global_modifiers", {}):
             mods = {}
             for modifier in global_mod.get("external_modifiers", []):
                 if modifier.get("type") == target_data_type:
@@ -2266,15 +2284,13 @@ def _collect_external_labeled(target, schema, target_data_type):
                     if not query_target:
                         continue
 
-                    links = list(mongo.db[link_collection].find(
-                        {link_query_target: str(target.get("_id", ""))},
-                    ))
+                    links = _memo_linked_find(_link_cache, link_collection, {link_query_target: str(target.get("_id", ""))})
                     for link in links:
                         # Resolve target object to get a name for the label
                         tgt_obj_name = "Unknown"
                         tgt_obj = None
                         if query_target in link:
-                            tgt_obj = mongo.db[collection].find_one({"_id": ObjectId(link[query_target])})
+                            tgt_obj = _memo_linked_find_one(_link_cache, collection, link[query_target])
                             if tgt_obj:
                                 tgt_obj_name = tgt_obj.get("name", tgt_obj.get("display_name", "Unknown"))
 
@@ -2300,9 +2316,7 @@ def _collect_external_labeled(target, schema, target_data_type):
                     query_attr = field_schema["queryTargetAttribute"]
                     if "_id" not in target:
                         continue
-                    linked_objects = list(mongo.db[collection].find(
-                        {query_attr: str(target["_id"])}
-                    ))
+                    linked_objects = _memo_linked_find(_link_cache, collection, {query_attr: str(target["_id"])})
                     for obj in linked_objects:
                         if not obj.get("equipped", True):
                             continue
@@ -2319,7 +2333,7 @@ def _collect_external_labeled(target, schema, target_data_type):
                     object_id = target.get(field_name)
                     if not object_id:
                         continue
-                    obj = mongo.db[collection].find_one({"_id": ObjectId(object_id)})
+                    obj = _memo_linked_find_one(_link_cache, collection, object_id)
                     if not obj:
                         continue
                     obj_name = obj.get("name", obj.get("display_name", "Unknown"))
@@ -2339,11 +2353,15 @@ def _collect_external_labeled(target, schema, target_data_type):
     return tagged
 
 
-def _build_unit_tagged_sources(target, schema, district_details, district_contributions=None, law_totals=None):
+def _build_unit_tagged_sources(target, schema, district_details, district_contributions=None, law_totals=None, _link_cache=None):
     """Build a comprehensive list of labeled modifier sources for nation/unit breakdown.
 
     district_contributions: pre-computed SourceContribution list from DistrictAdapter.collect.
     When provided, DB-driven districts are NOT reprocessed — avoids scaling/target mismatches.
+
+    _link_cache: see _memo_linked_find — threaded through to _collect_external_labeled
+    so it can reuse collect_external_requirements's already-fetched linked objects
+    (calculate_all_fields creates one cache and passes it to both).
 
     Returns list of {"label": str, "modifiers": dict}.  Each entry represents one
     distinct source (a law option, a district, a nation modifier, a technology, a city,
@@ -2663,7 +2681,7 @@ def _build_unit_tagged_sources(target, schema, district_details, district_contri
 
     # All remaining external sources (global mods, religion, wonders, region,
     # overlord/vassal stances, markets) — labeled automatically.
-    tagged.extend(_collect_external_labeled(target, schema, "nation"))
+    tagged.extend(_collect_external_labeled(target, schema, "nation", _link_cache=_link_cache))
 
     return tagged
 
@@ -3633,8 +3651,23 @@ def check_unit_requirements(target, unit_details,
             meets_requirements = False
         elif requirement == "artifact":
             nation_id = str(target.get("_id", ""))
-            # Lazily fetch ruler IDs once per unit check
-            ruler_ids = None
+            # check_unit_requirements is called once per unit type a nation
+            # could recruit — a target with the nation's own _calc_cache
+            # already has ruler_ids resolved once for the whole
+            # calculate_all_fields call (see _build_nation_calc_cache), so
+            # reuse that instead of re-querying characters for the same
+            # ruling_nation_org on every single unit with an artifact
+            # requirement (measured live on Khanya: 5 separate identical
+            # characters.find calls for 5 artifact-gated units).
+            _calc_cache = target.get("_calc_cache") or {}
+            ruler_ids = _calc_cache.get("ruler_ids")
+            if ruler_ids is None:
+                ruler_ids = [
+                    str(c["_id"])
+                    for c in category_data["characters"]["database"].find(
+                        {"ruling_nation_org": nation_id}, {"_id": 1}
+                    )
+                ] if nation_id else []
             for art_val in value:
                 if not art_val:
                     # Blank/unknown artifact prerequisite — hide the unit
@@ -3643,13 +3676,6 @@ def check_unit_requirements(target, unit_details,
                 if not nation_id:
                     meets_requirements = False
                     break
-                if ruler_ids is None:
-                    ruler_ids = [
-                        str(c["_id"])
-                        for c in category_data["characters"]["database"].find(
-                            {"ruling_nation_org": nation_id}, {"_id": 1}
-                        )
-                    ]
                 if not ruler_ids:
                     meets_requirements = False
                     break
@@ -4023,14 +4049,45 @@ def _modifier_source_active(obj):
     return obj.get("equipped", True) and obj.get("active", True)
 
 
-def collect_external_requirements(target, schema, target_data_type):
+def _memo_linked_find(link_cache, collection, query):
+    """Memoize mongo.db[collection].find(query) within one
+    calculate_all_fields call. collect_external_requirements and
+    _collect_external_labeled independently walk the exact same
+    external_calculation_requirements schema for the exact same target —
+    one to sum flat modifier totals, the other to build labeled tooltip
+    sources — and so issue the exact same linked-collection reads twice
+    over (measured live on Khanya: 5 duplicate markets.find calls alone).
+    `link_cache` is a plain dict callers create once per calculate_all_fields
+    call and pass to both; None (the default, for direct callers/tests that
+    don't pass one) disables memoization entirely rather than changing
+    behavior."""
+    if link_cache is None:
+        return list(mongo.db[collection].find(query))
+    key = ("find", collection, tuple(sorted(query.items())))
+    if key not in link_cache:
+        link_cache[key] = list(mongo.db[collection].find(query))
+    return link_cache[key]
+
+
+def _memo_linked_find_one(link_cache, collection, object_id):
+    """Same memoization as _memo_linked_find, for the find_one({"_id": ...})
+    lookups in the same two functions."""
+    if link_cache is None:
+        return mongo.db[collection].find_one({"_id": ObjectId(object_id)})
+    key = ("find_one", collection, str(object_id))
+    if key not in link_cache:
+        link_cache[key] = mongo.db[collection].find_one({"_id": ObjectId(object_id)})
+    return link_cache[key]
+
+
+def collect_external_requirements(target, schema, target_data_type, _link_cache=None):
     external_reqs = schema.get("external_calculation_requirements", {})
     collected_modifiers = []
-    
+
     # Add global modifiers
     _gm_sd = json_data.get("scope_definitions", {})
     from calculations.source_adapters import _resolve_modifier_type as _rmt_gm
-    global_modifiers = list(mongo.db["global_modifiers"].find())
+    global_modifiers = _memo_linked_find(_link_cache, "global_modifiers", {})
     for global_mod in global_modifiers:
         for modifier in global_mod.get("external_modifiers", []):
             if modifier.get("type") == target_data_type:
@@ -4099,8 +4156,8 @@ def collect_external_requirements(target, schema, target_data_type):
                 
                 if query_target:
                     # Find all links in the join table
-                    links = list(mongo.db[link_collection].find({link_query_target: str(target.get("_id", ""))}))
-                    
+                    links = _memo_linked_find(_link_cache, link_collection, {link_query_target: str(target.get("_id", ""))})
+
                     for link in links:
                         # Check the link object itself for modifiers
                         collected_modifiers.extend(collect_external_modifiers_from_object(link, required_fields, category_data.get(link_collection, {}).get("schema", {}), target_data_type, modifier_prefix, fields_as_modifiers, target=target, required_scope=required_scope))
@@ -4108,7 +4165,7 @@ def collect_external_requirements(target, schema, target_data_type):
                         # Get the target object and check it too
                         if query_target in link:
                             target_id = link[query_target]
-                            target_object = mongo.db[collection].find_one({"_id": ObjectId(target_id)})
+                            target_object = _memo_linked_find_one(_link_cache, collection, target_id)
                             if target_object:
                                 collected_modifiers.extend(collect_external_modifiers_from_object(target_object, required_fields, linked_object_schema, target_data_type, modifier_prefix, fields_as_modifiers, target=target, required_scope=required_scope))
 
@@ -4117,7 +4174,7 @@ def collect_external_requirements(target, schema, target_data_type):
                 linked_objects = []
 
                 if "_id" in target:
-                    linked_objects = list(mongo.db[collection].find({query_target: str(target.get("_id", ""))}))
+                    linked_objects = _memo_linked_find(_link_cache, collection, {query_target: str(target.get("_id", ""))})
 
                 for object in linked_objects:
                     if _modifier_source_active(object):
@@ -4127,7 +4184,7 @@ def collect_external_requirements(target, schema, target_data_type):
                 if not object_id:
                     continue
 
-                object = mongo.db[collection].find_one({"_id": ObjectId(object_id)})
+                object = _memo_linked_find_one(_link_cache, collection, object_id)
                 if not object:
                     continue
                 collected_modifiers.extend(collect_external_modifiers_from_object(object, required_fields, linked_object_schema, target_data_type, modifier_prefix, fields_as_modifiers, target=target, required_scope=required_scope))

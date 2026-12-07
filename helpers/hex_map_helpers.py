@@ -1,9 +1,12 @@
 from app_core import mongo, category_data, json_data
-from bson import ObjectId
+from bson import ObjectId, json_util
 import datetime
 import heapq
+import os
+import tempfile
 import threading
 from collections import deque
+from time import monotonic
 
 AXIAL_DIRECTIONS = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1)]
 
@@ -389,6 +392,12 @@ def _patch_process_tile_cache(tile):
             cached_tiles.append(patched)
         _process_tile_cache["version"] = current_version
 
+    # Outside the lock — disk I/O shouldn't block other threads patching
+    # the in-memory cache. Throttled (see that function's docstring) so a
+    # tick writing hundreds of tiles in a row doesn't rewrite the whole
+    # shared file hundreds of times.
+    _maybe_write_disk_tile_cache_throttled(current_version, cached_tiles)
+
 
 def _sync_tile_chunk(tile_id):
     """Re-fetch one tile by its _id and upsert it into its chunk's tiles
@@ -488,6 +497,148 @@ _process_tile_cache_lock = threading.Lock()
 _process_tile_cache = {"mongo_id": None, "version": None, "tiles": None, "index": None}
 
 
+# Optional second cache layer, on local disk, shared by every gunicorn
+# worker PROCESS on the same dyno (Procfile: --workers=3) — unlike
+# _process_tile_cache above, which is plain in-memory and therefore
+# invisible to the other two worker processes entirely. Each worker is a
+# separate OS process with its own copy of every module-level variable, so
+# without this, "recalculate Khanya" paying the full ~12s fetch on worker A
+# tells workers B and C nothing: the very next recalculation can land on
+# either of them (Heroku's router has no notion of "which worker is warm")
+# and pay the exact same ~12s again, making the cost look like it recurs on
+# every call instead of once per actual tile-data change. Confirmed live
+# 2026-12-07: "recalculating Khanya a second time" was still slow because
+# it hit a different worker, not because anything re-invalidated the first
+# worker's cache.
+#
+# Off (None) by default — only enable_shared_tile_cache_file() (called once
+# from app.py, like start_propagation_outbox_worker/warm_tile_cache_async)
+# turns it on, so scripts/tests/migrations that import this module directly
+# never touch disk for this. That also sidesteps a real correctness risk:
+# two unrelated mongomock databases in two different tests can coincidentally
+# reach the same small tile_version number, and a shared file keyed only on
+# that number can't otherwise tell them apart.
+_SHARED_TILE_CACHE_PATH = None
+_disk_tile_cache_lock = threading.Lock()
+_last_disk_tile_cache_write = 0.0
+# Bounds how often a single/few-tile write (_patch_process_tile_cache,
+# called once per tile during a tick's commit loop — see that function's
+# own docstring) rewrites the whole shared file to disk. Without this, a
+# tick placing hundreds of tiles would serialize and write the full
+# ~1-2MB tile list to disk hundreds of times in a row — each write is fast
+# (local disk, not Mongo) but hundreds of them is still pure waste when all
+# that matters is that *some* recent snapshot is available for a sibling
+# worker to read. 2 seconds bounds how stale that snapshot can ever be
+# without adding meaningful overhead to a tick that already runs for
+# minutes to over an hour.
+_DISK_TILE_CACHE_WRITE_THROTTLE_SECONDS = 2.0
+
+
+def enable_shared_tile_cache_file(path=None):
+    """Turn on the disk-backed cache layer described above. Call once from
+    app.py — never at this module's own import time (see that constant's
+    comment for why)."""
+    global _SHARED_TILE_CACHE_PATH
+    _SHARED_TILE_CACHE_PATH = path or os.path.join(tempfile.gettempdir(), "poa_hex_tile_cache.json")
+
+
+def _read_disk_tile_cache(expected_version):
+    """Return the cached tile list iff it's stamped with exactly
+    `expected_version`, else None (covers: file missing, unreadable,
+    corrupt, or simply stale — all treated the same way, as a cache miss
+    that falls back to Mongo)."""
+    if not _SHARED_TILE_CACHE_PATH:
+        return None
+    try:
+        with open(_SHARED_TILE_CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json_util.loads(f.read())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != expected_version:
+        return None
+    tiles = data.get("tiles")
+    return tiles if isinstance(tiles, list) else None
+
+
+def _write_disk_tile_cache(version, tiles):
+    """Best-effort, atomic (write-temp-then-replace) write — a concurrent
+    reader on a sibling worker process can never observe a half-written
+    file, and any failure here (disk full, permissions, ...) just means the
+    next reader falls back to Mongo exactly as if this layer didn't exist."""
+    if not _SHARED_TILE_CACHE_PATH:
+        return
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            dir=os.path.dirname(_SHARED_TILE_CACHE_PATH) or None,
+            prefix="poa_hex_tile_cache_",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json_util.dumps({"version": version, "tiles": tiles}))
+            os.replace(tmp_path, _SHARED_TILE_CACHE_PATH)
+        except OSError:
+            os.remove(tmp_path)
+            raise
+    except OSError:
+        pass
+
+
+def _maybe_write_disk_tile_cache_throttled(version, tiles):
+    """Same write as _write_disk_tile_cache, but skipped if the last write
+    happened too recently — see _DISK_TILE_CACHE_WRITE_THROTTLE_SECONDS."""
+    if not _SHARED_TILE_CACHE_PATH:
+        return
+    global _last_disk_tile_cache_write
+    now = monotonic()
+    with _disk_tile_cache_lock:
+        if now - _last_disk_tile_cache_write < _DISK_TILE_CACHE_WRITE_THROTTLE_SECONDS:
+            return
+        _last_disk_tile_cache_write = now
+    _write_disk_tile_cache(version, tiles)
+
+
+_REBUILD_RETRY_ATTEMPTS = 5
+
+
+def _rebuild_tile_chunks_until_consistent(max_attempts=_REBUILD_RETRY_ATTEMPTS):
+    """Call rebuild_tile_chunks(), retrying (bounded) until it actually
+    lands in sync instead of trusting the first attempt unconditionally.
+
+    rebuild_tile_chunks() deliberately leaves chunk_synced_version
+    mismatched with tile_version when a concurrent write raced its scan
+    (see that function's own docstring) — correct for whoever reads NEXT,
+    since they'll see the mismatch and heal again. But this caller is the
+    one reading RIGHT NOW: reading the just-rebuilt chunks and returning
+    them unconditionally, with no check of whether the rebuild actually
+    landed clean, means a request made during a long write-heavy stretch
+    (an AI Decision Tick alone can run over an hour, continuously writing
+    hex_map_tiles — see tick_helpers.py) can serve the very race it just
+    detected, over and over, since every later request's rebuild attempt
+    can race the SAME still-running tick again. That's exactly the
+    "tiles go briefly blank, come back on a later read" pattern reported
+    2026-12-05 (q=103, r=-28 and others) — each individual rebuild's own
+    guard worked exactly as designed (nothing was ever permanently wrong),
+    but nothing retried within a single call, so a request landing
+    mid-race got served an incomplete answer instead of waiting for a
+    clean one.
+
+    Bounded rather than unbounded: an attempt only fails to land in sync
+    when a write races it in a specific few-hundred-millisecond window, so
+    a handful of retries is overwhelmingly likely to land clean even
+    during sustained tick write activity, and an unbounded retry loop
+    would risk never returning at all against a pathological, truly
+    continuous write stream."""
+    version = rebuild_tile_chunks()
+    for _ in range(max_attempts - 1):
+        config = mongo.db.global_modifiers.find_one(
+            {"name": _HEX_MAP_CONFIG_NAME}, {"tile_version": 1, "chunk_synced_version": 1}
+        ) or {}
+        if config.get("chunk_synced_version") == config.get("tile_version"):
+            return config.get("tile_version")
+        version = rebuild_tile_chunks()
+    return version
+
+
 def get_all_tiles_from_chunks():
     """Return every tile (the same flat list shape a direct hex_map_tiles
     scan produces). See the module comment above and this file's
@@ -497,7 +648,15 @@ def get_all_tiles_from_chunks():
     chunk_synced_version doesn't match the live tile_version (a missed
     sync hook, or chunks that were never built), so a stale mirror never
     silently serves wrong data — the worst case is paying one full rebuild
-    instead of hitting the fast path.
+    instead of hitting the fast path. See
+    _rebuild_tile_chunks_until_consistent for why that rebuild is retried
+    rather than trusted on the first attempt.
+
+    Beneath the in-memory _process_tile_cache (per-process) sits the
+    optional shared disk cache (per-dyno, see enable_shared_tile_cache_file)
+    — checked only on a miss here, so a sibling worker process that already
+    paid the full Mongo fetch for this exact version saves every other
+    worker from paying it again too.
     """
     mongo_id = id(mongo)
     config = mongo.db.global_modifiers.find_one(
@@ -515,11 +674,16 @@ def get_all_tiles_from_chunks():
 
     synced_version = config.get("chunk_synced_version")
     if synced_version != current_version:
-        current_version = rebuild_tile_chunks()
+        current_version = _rebuild_tile_chunks_until_consistent()
+        tiles = None  # the mirror itself just changed; any disk snapshot predates it too
+    else:
+        tiles = _read_disk_tile_cache(current_version)
 
-    tiles = []
-    for chunk in mongo.db.hex_map_tile_chunks.find({}, {"_id": 0, "tiles": 1}):
-        tiles.extend(chunk.get("tiles", []))
+    if tiles is None:
+        tiles = []
+        for chunk in mongo.db.hex_map_tile_chunks.find({}, {"_id": 0, "tiles": 1}):
+            tiles.extend(chunk.get("tiles", []))
+        _write_disk_tile_cache(current_version, tiles)
 
     with _process_tile_cache_lock:
         _process_tile_cache["mongo_id"] = mongo_id
@@ -531,6 +695,37 @@ def get_all_tiles_from_chunks():
 
 def get_all_tiles():
     return [_coerce_tile(t) for t in get_all_tiles_from_chunks()]
+
+
+def warm_tile_cache_async():
+    """Kick off a background fetch of the full tile list right away, so the
+    ~several-second aggregate transfer cost (see _process_tile_cache's
+    module comment — measured at ~12s on this Atlas tier/connection) is
+    paid once in the background right after a worker boots, instead of
+    being inflicted synchronously on whichever request happens to be first
+    to need tile data after a deploy/dyno-cycle/restart (e.g. an admin
+    recalculating a single nation, where compute_admin_range_out_of_range
+    needs the full tile list — see the 2026-12-07 "recalculating Khanya is
+    slow" report, which traced back to exactly this: nothing was wrong with
+    Khanya's own data, it was just unlucky enough to be the first thing
+    that touched the map after the process cache went cold).
+
+    Call this once from app.py (not at this module's own import time) so
+    scripts/tests/migrations that import this module directly never spawn
+    a background thread — same pattern as
+    start_propagation_outbox_worker/start_ai_review_worker. Safe to call
+    redundantly (e.g. if a real request already won the race and warmed
+    the cache first) since get_all_tiles_from_chunks's own version check
+    makes a second fetch of the same version a no-op.
+    """
+    def _warm():
+        try:
+            get_all_tiles_from_chunks()
+        except Exception:
+            import traceback
+            print("Background tile cache warm-up failed:")
+            traceback.print_exc()
+    threading.Thread(target=_warm, daemon=True).start()
 
 
 def get_tile_ids_by_coords(coords):
@@ -702,8 +897,12 @@ def route_cost_reduction(tile):
 def compute_admin_range_out_of_range(nation_name, admin, nomadic=False, all_tiles=None):
     """Return a set of (q, r) owned by nation_name that exceed admin movement range.
 
-    Non-nomadic: limit = admin * 4, measured from building tiles (city/district/wonder);
-    falls back to capital tile if no buildings exist.
+    Non-nomadic: limit = admin * 4, measured from the capital tile (even when
+    it has no city built on it) plus every building tile (city/district/
+    wonder) — the capital is always a source now, not just a fallback for
+    when no buildings exist (2026-12-07: a capital with only, say, a
+    district elsewhere used to measure range from that district alone,
+    ignoring the capital itself).
     Nomadic: limit = admin * 8, always measured from capital tile only (no buildings).
     If no source tile is found, all owned tiles are returned as out-of-range.
 
@@ -765,15 +964,14 @@ def compute_admin_range_out_of_range(nation_name, admin, nomadic=False, all_tile
             (t["q"], t["r"]) for t in all_tiles
             if t.get("owner") == nation_name and (t.get("city") or t.get("district") or t.get("wonder"))
         )
-        if building_coords:
-            sources = building_coords
-        else:
-            # Fall back to capital tile when no buildings exist
-            capital_coords = frozenset(
-                (t["q"], t["r"]) for t in all_tiles
-                if t.get("owner") == nation_name and t.get("capital")
-            )
-            sources = capital_coords
+        # The capital is always a source, even without a building on it —
+        # unioned with building_coords rather than only used as a fallback
+        # for when building_coords is empty.
+        capital_coords = frozenset(
+            (t["q"], t["r"]) for t in all_tiles
+            if t.get("owner") == nation_name and t.get("capital")
+        )
+        sources = building_coords | capital_coords
 
     if not sources:
         return set(owned_coords)

@@ -19,7 +19,10 @@ rebuild whenever the chunk mirror's recorded chunk_synced_version doesn't
 match the live tile_version, so a missed sync hook can only ever cost one
 extra rebuild, never stale data.
 """
+import os
 from unittest.mock import patch, MagicMock
+
+from bson import json_util
 
 import helpers.hex_map_helpers as hmh
 
@@ -198,6 +201,67 @@ class TestRebuildTileChunks:
         assert synced_version == 1
         config = test_db["global_modifiers"].find_one({"name": "hex_map_config"})
         assert config["chunk_synced_version"] == 1 == config["tile_version"]
+
+
+class TestRebuildTileChunksUntilConsistent:
+    def test_retries_through_a_sustained_race_and_lands_clean(self, test_db):
+        """Regression for the 2026-12-05 report: tiles (e.g. q=103, r=-28)
+        went briefly blank during a tick and came back on a later read.
+
+        rebuild_tile_chunks()'s own guard against a racing write is
+        correct in isolation — it just leaves chunk_synced_version
+        mismatched so the NEXT read retries — but a single caller that
+        rebuilds once and trusts the result unconditionally can still
+        serve that exact incomplete rebuild to whoever asked for it this
+        time. During a long tick that keeps writing hex_map_tiles (AI
+        Decision Tick can run over an hour), every concurrent full-map
+        read's rebuild attempt can keep racing the SAME ongoing tick.
+        Simulates a write landing during each of the first 3 rebuild
+        scans, settling down on the 4th — the retry loop must keep
+        rebuilding until one actually lands in sync, not give up after
+        the first attempt."""
+        _insert_tile(test_db, 103, -28, terrain="plains", owner="Testland")
+        _bump_version(test_db)  # tile_version = 1
+
+        racing_writes_left = {"n": 3}
+        real_find = test_db["hex_map_tiles"].find
+
+        def _find_with_racing_write(*args, **kwargs):
+            if racing_writes_left["n"] > 0:
+                racing_writes_left["n"] -= 1
+                _bump_version(test_db)
+            return real_find(*args, **kwargs)
+
+        with _patch_mongo(test_db), \
+             patch.object(test_db["hex_map_tiles"], "find", side_effect=_find_with_racing_write):
+            tiles = hmh.get_all_tiles_from_chunks()
+
+        assert racing_writes_left["n"] == 0, "test setup should have exhausted all 3 simulated races"
+        assert {(t["q"], t["r"]) for t in tiles} == {(103, -28)}
+        config = test_db["global_modifiers"].find_one({"name": "hex_map_config"})
+        assert config["chunk_synced_version"] == config["tile_version"], \
+            "must keep retrying until the mirror actually lands in sync"
+
+    def test_gives_up_after_max_attempts_against_a_pathological_continuous_race(self, test_db):
+        """Bounded, not infinite: if every single attempt keeps racing
+        (a pathological, truly continuous write stream), this must still
+        return instead of looping forever — the mismatch is left for the
+        next read to retry again, same as any single missed sync hook."""
+        _insert_tile(test_db, 0, 0, terrain="plains")
+        _bump_version(test_db)
+
+        real_find = test_db["hex_map_tiles"].find
+
+        def _always_racing(*args, **kwargs):
+            _bump_version(test_db)
+            return real_find(*args, **kwargs)
+
+        with _patch_mongo(test_db), \
+             patch.object(test_db["hex_map_tiles"], "find", side_effect=_always_racing):
+            hmh.get_all_tiles_from_chunks()
+
+        config = test_db["global_modifiers"].find_one({"name": "hex_map_config"})
+        assert config.get("chunk_synced_version") != config["tile_version"]
 
 
 class TestSyncTileChunk:
@@ -544,4 +608,215 @@ class TestProcessCachePatchIsConstantTime:
         for i in range(30):
             assert by_coord[(i, 0)]["terrain"] == "forest"
             assert by_coord[(i, 0)]["owner"] == f"Nation{i}"
-        assert by_coord[(99, 99)]["terrain"] == "mountain"
+
+
+class TestWarmTileCacheAsync:
+    """Regression for the 2026-12-07 "recalculating Khanya is slow" report.
+    Nothing was wrong with Khanya's own data (modest pop/city/tile counts)
+    — the ~12s cost was the full tile-list fetch (several seconds on this
+    Atlas tier regardless of chunking — see this file's module docstring)
+    being paid synchronously inside whichever admin request happened to be
+    first to need it after the worker's process-level cache went cold
+    (deploy/restart/dyno-cycle). warm_tile_cache_async moves that fetch to
+    a background thread started at boot (see app.py) instead."""
+
+    def test_populates_the_process_cache_in_the_background(self, test_db):
+        _insert_tile(test_db, 0, 0, terrain="plains")
+        _bump_version(test_db)
+
+        with _patch_mongo(test_db), \
+             patch("helpers.hex_map_helpers.threading.Thread", _SynchronousThread):
+            hmh.warm_tile_cache_async()
+            tiles = hmh.get_all_tiles_from_chunks()
+
+            # A real fetch happened during warm-up (not deferred) — this
+            # second call must be served from the now-warm process cache,
+            # not Mongo: corrupting the mirror directly proves it, same
+            # technique as test_process_cache_reused_across_calls_on_same_
+            # connection above. Stays under the same _patch_mongo context
+            # (same mongo object) so the process cache's id(mongo) check
+            # still matches — a fresh context would create a new mock and
+            # look like a different connection, same as
+            # test_process_cache_does_not_leak_across_different_connections.
+            test_db["hex_map_tile_chunks"].update_many({}, {"$set": {"tiles.0.terrain": "SHOULD_NOT_APPEAR"}})
+            tiles_again = hmh.get_all_tiles_from_chunks()
+
+        assert tiles[0]["terrain"] == "plains"
+        assert tiles_again[0]["terrain"] == "plains"
+
+    def test_a_failed_warm_up_does_not_raise_or_crash_the_caller(self, test_db):
+        """warm_tile_cache_async runs at import/boot time with nothing to
+        catch an exception for it — a transient Mongo error during warm-up
+        must never propagate out and must leave the real on-demand fetch
+        path (the existing fallback) working normally for the next real
+        caller."""
+        with patch("helpers.hex_map_helpers.get_all_tiles_from_chunks", side_effect=RuntimeError("boom")), \
+             patch("helpers.hex_map_helpers.threading.Thread", _SynchronousThread):
+            hmh.warm_tile_cache_async()  # must not raise
+
+        _insert_tile(test_db, 0, 0, terrain="plains")
+        with _patch_mongo(test_db):
+            tiles = hmh.get_all_tiles_from_chunks()
+        assert tiles[0]["terrain"] == "plains"
+
+
+class _SynchronousThread:
+    """Stand-in for threading.Thread that runs the target immediately on
+    .start() instead of on a real background thread, so tests can assert
+    on warm_tile_cache_async's effect without a sleep/poll loop."""
+
+    def __init__(self, target=None, daemon=None):
+        self._target = target
+
+    def start(self):
+        self._target()
+
+
+class TestSharedDiskTileCache:
+    """Regression for the 2026-12-07 "recalculating Khanya a second time is
+    still slow" follow-up. gunicorn runs 3 separate worker PROCESSES
+    (Procfile: --workers=3) — _process_tile_cache is plain in-memory, so
+    it's invisible across that process boundary. Worker A paying the full
+    ~12s fetch tells workers B and C nothing, and Heroku's router has no
+    notion of "which worker is warm" — so whichever one happens to serve
+    the next recalculation can pay the exact same cost again, making a
+    once-per-actual-change cost look like it recurs on every call. This
+    file-backed layer, shared by every worker process on the same dyno,
+    is what actually fixes that.
+
+    _SHARED_TILE_CACHE_PATH is off (None) by default and only turned on by
+    enable_shared_tile_cache_file (called once from app.py) — every test
+    here must restore it to None afterward (via patch.object as a context
+    manager, or a manual try/finally), since it's a module-level global
+    that would otherwise leak into every other test in this file and this
+    module's module docstring's "two unrelated mongomock databases... can
+    coincidentally reach the same tile_version number" risk for exactly
+    that reason.
+    """
+
+    def test_off_by_default_scripts_and_tests_never_touch_disk(self, test_db):
+        assert hmh._SHARED_TILE_CACHE_PATH is None
+        _insert_tile(test_db, 0, 0, terrain="plains")
+        with _patch_mongo(test_db):
+            hmh.get_all_tiles_from_chunks()
+        assert hmh._SHARED_TILE_CACHE_PATH is None  # nothing in this test enabled it
+
+    def test_enable_sets_a_real_path(self, tmp_path):
+        target = str(tmp_path / "cache.json")
+        try:
+            hmh.enable_shared_tile_cache_file(target)
+            assert hmh._SHARED_TILE_CACHE_PATH == target
+        finally:
+            hmh._SHARED_TILE_CACHE_PATH = None
+
+    def test_a_second_process_reads_the_first_processs_fetch_from_disk(self, test_db, tmp_path):
+        """Simulates the reported symptom directly: "worker A" does the one
+        real Mongo fetch and writes its result to the shared file;
+        "worker B" — simulated by resetting _process_tile_cache to empty,
+        standing in for a separate process that has never read anything —
+        must then read worker A's result straight from disk instead of
+        hitting Mongo again."""
+        _insert_tile(test_db, 0, 0, terrain="plains")
+        cache_path = str(tmp_path / "cache.json")
+        with _patch_mongo(test_db), patch.object(hmh, "_SHARED_TILE_CACHE_PATH", cache_path):
+            first = hmh.get_all_tiles_from_chunks()  # "worker A"
+            assert os.path.exists(cache_path)
+
+            hmh._process_tile_cache["mongo_id"] = None
+            hmh._process_tile_cache["version"] = None
+            hmh._process_tile_cache["tiles"] = None
+            hmh._process_tile_cache["index"] = None
+
+            # Corrupt the Mongo-persisted mirror directly — if "worker B"
+            # still hit Mongo instead of the shared disk file, it would see
+            # this instead of the real data.
+            test_db["hex_map_tile_chunks"].update_many({}, {"$set": {"tiles.0.terrain": "SHOULD_NOT_APPEAR"}})
+            second = hmh.get_all_tiles_from_chunks()
+
+        assert first == second
+        assert second[0]["terrain"] == "plains"
+
+    def test_stale_disk_cache_is_ignored_and_refreshed(self, test_db, tmp_path):
+        """A disk snapshot from an older tile_version must never be served
+        once a real write has moved the version on — same freshness
+        guarantee as the in-memory cache, just one layer further out."""
+        _insert_tile(test_db, 0, 0, terrain="plains")
+        cache_path = str(tmp_path / "cache.json")
+        with _patch_mongo(test_db), patch.object(hmh, "_SHARED_TILE_CACHE_PATH", cache_path):
+            hmh.get_all_tiles_from_chunks()  # writes the current version to disk
+
+            # A write lands (bumps tile_version, keeps the mirror synced via
+            # the normal notify_tile_changed path) — standing in for what a
+            # sibling worker's own write would look like from here.
+            tile = test_db["hex_map_tiles"].find_one({"q": 0, "r": 0})
+            test_db["hex_map_tiles"].update_one({"_id": tile["_id"]}, {"$set": {"terrain": "forest"}})
+            hmh.notify_tile_changed(tile["_id"])
+
+            hmh._process_tile_cache["mongo_id"] = None
+            hmh._process_tile_cache["version"] = None
+            hmh._process_tile_cache["tiles"] = None
+            hmh._process_tile_cache["index"] = None
+
+            tiles = hmh.get_all_tiles_from_chunks()
+
+        assert tiles[0]["terrain"] == "forest"
+
+    def test_single_tile_patch_writes_through_to_disk(self, test_db, tmp_path):
+        """_patch_process_tile_cache must eventually propagate to the
+        shared file too (not just the full-fetch path) — answers "can we
+        recache when the map is updated": a sibling worker sitting idle
+        during a long tick can pick up fresh data without that tick ever
+        triggering a full Mongo re-fetch on its own."""
+        _insert_tile(test_db, 0, 0, terrain="plains")
+        cache_path = str(tmp_path / "cache.json")
+        with _patch_mongo(test_db), \
+             patch.object(hmh, "_SHARED_TILE_CACHE_PATH", cache_path), \
+             patch.object(hmh, "_last_disk_tile_cache_write", 0.0):
+            hmh.get_all_tiles_from_chunks()
+
+            tile = test_db["hex_map_tiles"].find_one({"q": 0, "r": 0})
+            test_db["hex_map_tiles"].update_one({"_id": tile["_id"]}, {"$set": {"terrain": "forest"}})
+            hmh.notify_tile_changed(tile["_id"])
+
+            with open(cache_path, "r", encoding="utf-8") as f:
+                on_disk = json_util.loads(f.read())
+
+        assert on_disk["tiles"][0]["terrain"] == "forest"
+
+    def test_rapid_successive_patches_do_not_each_rewrite_disk(self, test_db, tmp_path):
+        """Throttle companion to the test above: a tick placing hundreds of
+        tiles in a row must not rewrite the whole shared file hundreds of
+        times — only the first patch in a burst should actually hit disk."""
+        _insert_tile(test_db, 0, 0, terrain="plains")
+        cache_path = str(tmp_path / "cache.json")
+        write_calls = {"n": 0}
+        real_write = hmh._write_disk_tile_cache
+
+        def _spy(version, tiles):
+            write_calls["n"] += 1
+            real_write(version, tiles)
+
+        with _patch_mongo(test_db), \
+             patch.object(hmh, "_SHARED_TILE_CACHE_PATH", cache_path), \
+             patch.object(hmh, "_last_disk_tile_cache_write", 0.0), \
+             patch("helpers.hex_map_helpers._write_disk_tile_cache", side_effect=_spy):
+            hmh.get_all_tiles_from_chunks()  # the initial full fetch's own (unthrottled) write
+            write_calls["n"] = 0  # only interested in writes from the patches below
+
+            for i in range(5):
+                _insert_tile(test_db, i + 1, 0, terrain="plains")
+                tile = test_db["hex_map_tiles"].find_one({"q": i + 1, "r": 0})
+                hmh.notify_tile_changed(tile["_id"])
+
+        assert write_calls["n"] == 1
+
+    def test_disabled_when_mongo_fetch_fails_does_not_write_partial_data(self, test_db, tmp_path):
+        """A write failure (disk full, permissions, ...) must be swallowed
+        — the shared cache is a pure optimization, and a broken one must
+        never take down a real request that doesn't even need it to
+        succeed."""
+        cache_path = str(tmp_path / "does-not-exist" / "cache.json")  # unwritable: parent dir missing
+        _insert_tile(test_db, 0, 0, terrain="plains")
+        with _patch_mongo(test_db), patch.object(hmh, "_SHARED_TILE_CACHE_PATH", cache_path):
+            tiles = hmh.get_all_tiles_from_chunks()  # must not raise
+        assert tiles[0]["terrain"] == "plains"

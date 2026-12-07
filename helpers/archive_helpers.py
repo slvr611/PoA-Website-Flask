@@ -29,6 +29,24 @@ ARCHIVE_AFTER_N_SESSIONS = 5
 # all of it (and risking never finishing at all).
 _ARCHIVE_MAX_DOCS_PER_RUN = 2000
 
+# How many full change documents are read from Mongo / written to a file /
+# uploaded to S3 / deleted at once within a single archive_old_changes
+# call. On 2026-11-30 the "reading backlog from MongoDB" step — which used
+# to materialize up to _ARCHIVE_MAX_DOCS_PER_RUN full before/after document
+# snapshots into one Python list before writing anything — froze exactly
+# when the dyno restarted (tick_status's heartbeat stopped updating within
+# 3 minutes of the dyno's recorded boot time), almost certainly an R14 OOM
+# kill: a hard process kill never reaches the try/except in
+# _run_tick_guarded that would otherwise mark the tick failed, so
+# tick_status was left claiming running=True indefinitely. Processing in
+# small batches — mirroring scripts/archive_old_changes.py's manual
+# equivalent, which already used this pattern for the same memory reason —
+# bounds how much of the backlog is ever held in memory at once, and means
+# a crash mid-run only loses the one in-flight batch instead of starting
+# the whole backlog over from scratch next time (every earlier batch was
+# already uploaded and deleted).
+_ARCHIVE_BATCH_SIZE = 250
+
 
 def _set_archive_progress(label):
     """Best-effort heartbeat update so a hang inside this function shows
@@ -70,6 +88,12 @@ def archive_old_changes(current_session):
 
     cutoff = current_session - ARCHIVE_AFTER_N_SESSIONS
     _set_archive_progress("reading backlog from MongoDB")
+    # Projected to _id only: this read's whole job is deciding WHICH
+    # documents are eligible, not fetching their (potentially large) full
+    # before/after bodies — that happens per-batch below instead, so this
+    # step's own memory footprint stays tiny regardless of how big the
+    # backlog has grown.
+    #
     # allow_disk_use: a backlog grown large enough (e.g. from prior ticks
     # failing to fully archive it) can make this sort exceed MongoDB's
     # 32MB in-memory sort limit outright (QueryExceededMemoryLimitNoDiskUseAllowed)
@@ -78,42 +102,59 @@ def archive_old_changes(current_session):
     # app_core.ensure_mongo_indexes) should make this unnecessary once
     # built, but costs nothing when the index already covers the sort.
     #
-    # max_time_ms: this exact read hung for 1.5+ hours in production with
-    # the index and allow_disk_use already in place and zero further
-    # signal — indistinguishable from "very slow" with no way to tell if
-    # it would ever return. Same bounded-call philosophy as the Mongo pool
-    # wait and S3 client timeouts elsewhere in this incident: turn an
-    # indefinite hang into a catchable, reported failure so the next one
-    # at least produces diagnosable evidence instead of silence.
-    docs = list(mongo.db.changes.find(
-        {"status": {"$ne": "Pending"}, "session_number": {"$lt": cutoff}}
-    ).sort("session_number", 1).limit(_ARCHIVE_MAX_DOCS_PER_RUN).allow_disk_use(True).max_time_ms(300000))
-    if not docs:
+    # max_time_ms: bounds how long MongoDB itself spends executing this
+    # query. It does NOT bound this process's own memory use while
+    # materializing the result (that's what the _id-only projection and
+    # the per-batch loop below are for) — conflating the two is what let
+    # the 2026-11-30 OOM happen even with this already in place.
+    ids = [d["_id"] for d in mongo.db.changes.find(
+        {"status": {"$ne": "Pending"}, "session_number": {"$lt": cutoff}}, {"_id": 1},
+    ).sort("session_number", 1).limit(_ARCHIVE_MAX_DOCS_PER_RUN).allow_disk_use(True).max_time_ms(300000)]
+    if not ids:
         return "No changes to archive."
 
     timestamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
-    filename = f"changes_archive_{timestamp}_session-{current_session}.json"
-    tmp_path = os.path.join(os.getcwd(), filename)
+    archived_total = 0
+    batch_num = 0
+    total_batches = -(-len(ids) // _ARCHIVE_BATCH_SIZE)  # ceil division
+    last_s3_key = None
 
-    # Explicit UTF-8: without it, open() defaults to the OS's preferred
-    # locale encoding — a legacy codepage on Windows — which can't
-    # represent every character an archived change might contain and
-    # raises UnicodeEncodeError (see the same fix in tick_helpers.py's
-    # give_tick_summary).
-    _set_archive_progress(f"writing {len(docs)} changes to a local file")
-    with open(tmp_path, 'w', encoding='utf-8') as f:
-        f.write(json_util.dumps(docs, indent=2))
+    for start in range(0, len(ids), _ARCHIVE_BATCH_SIZE):
+        batch_num += 1
+        batch_ids = ids[start:start + _ARCHIVE_BATCH_SIZE]
+        _set_archive_progress(
+            f"archiving batch {batch_num}/{total_batches} "
+            f"({archived_total}/{len(ids)} changes done)"
+        )
+        docs = list(mongo.db.changes.find({"_id": {"$in": batch_ids}}))
+        if not docs:
+            continue
 
-    s3_key = f"backups/{filename}"
-    _set_archive_progress(f"uploading {len(docs)} changes to S3")
-    success, message = upload_to_s3(tmp_path, s3_key)
-    os.remove(tmp_path)
+        filename = f"changes_archive_{timestamp}_session-{current_session}_batch{batch_num:04d}.json"
+        tmp_path = os.path.join(os.getcwd(), filename)
 
-    if not success:
-        return f"Archive upload failed ({message}). Changes NOT deleted."
+        # Explicit UTF-8: without it, open() defaults to the OS's preferred
+        # locale encoding — a legacy codepage on Windows — which can't
+        # represent every character an archived change might contain and
+        # raises UnicodeEncodeError (see the same fix in tick_helpers.py's
+        # give_tick_summary).
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            f.write(json_util.dumps(docs, indent=2))
 
-    ids = [d["_id"] for d in docs]
-    _set_archive_progress(f"deleting {len(docs)} archived changes from MongoDB")
-    mongo.db.changes.delete_many({"_id": {"$in": ids}})
+        s3_key = f"backups/{filename}"
+        success, message = upload_to_s3(tmp_path, s3_key)
+        os.remove(tmp_path)
 
-    return f"Archived {len(docs)} changes to S3: {s3_key}"
+        if not success:
+            return (
+                f"Archive upload failed on batch {batch_num}/{total_batches} ({message}). "
+                f"{archived_total}/{len(ids)} changes archived so far; the rest "
+                f"were NOT deleted and remain for the next tick."
+            )
+
+        doc_ids = [d["_id"] for d in docs]
+        mongo.db.changes.delete_many({"_id": {"$in": doc_ids}})
+        archived_total += len(docs)
+        last_s3_key = s3_key
+
+    return f"Archived {archived_total} changes to S3 across {batch_num} file(s), e.g. {last_s3_key}."
