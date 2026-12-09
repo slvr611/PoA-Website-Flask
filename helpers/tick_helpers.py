@@ -390,6 +390,60 @@ class TickPartialCommitError(Exception):
         super().__init__(str(original))
 
 
+class TickValidationError(Exception):
+    """Raised by _validate_pending_before_commit — deliberately a plain
+    failure, NOT a TickPartialCommitError, since it always happens before
+    _commit_pending_changes commits a single chunk. Carries which item
+    failed so the report names it instead of just the bare error."""
+    def __init__(self, data_type, item_id, reason, original):
+        self.data_type = data_type
+        self.item_id = item_id
+        self.reason = reason
+        self.original = original
+        super().__init__(
+            f"Validating queued {data_type} change ({reason!r}, item "
+            f"{item_id}) before commit failed: {original}"
+        )
+
+
+def _validate_pending_before_commit(pending):
+    """Recalculate every queued item that commit WOULD recalculate fresh
+    (anything not already_calculated=True — see _queue_change) up front,
+    before a single commit chunk runs, so a bad value anywhere (e.g. the
+    2026-12 incident: a character's ruling_nation_org had somehow become
+    the literal string "None", which crashed collect_external_requirements
+    with bson.errors.InvalidId) fails the WHOLE tick with zero chunks
+    committed — the same clean, easy-to-retry "nothing applied" outcome as
+    a compute-phase failure — instead of surfacing partway through
+    committing, after an unpredictable number of chunks are stuck live
+    with no way back except restoring the entire database from the
+    pre-tick backup, which is what actually happened in that incident (and
+    which also discards any unrelated activity that happened after that
+    backup was taken).
+
+    Runs _calculate_and_attach_fields on a deepcopy of each item's
+    after_data, never the item itself — this is a pure dry run that
+    changes nothing about what the real commit later writes, only when a
+    bad value is caught. Items already marked already_calculated=True are
+    skipped since commit itself won't recalculate them either (they were
+    already safely calculated during the tick's compute phase)."""
+    from helpers.change_helpers import _calculate_and_attach_fields
+    to_check = [item for item in pending if not item.get("already_calculated")]
+    if not to_check:
+        return
+    _log_tick_step("Validating Pending Changes")
+    total = len(to_check)
+    for i, item in enumerate(to_check):
+        _log_tick_item_progress(
+            i + 1, total, f"{item['data_type']}: {item.get('reason', '?')}",
+            force=(i == 0 or i == total - 1),
+        )
+        try:
+            _calculate_and_attach_fields(item["data_type"], deepcopy(item["after_data"]))
+        except Exception as e:
+            raise TickValidationError(item["data_type"], item.get("item_id"), item.get("reason"), e) from e
+
+
 def _commit_pending_changes(pending):
     """Apply every change queued via _queue_change, grouped into one
     transaction per CHUNK of up to _COMMIT_CHUNK_SIZE items of the same
@@ -410,6 +464,11 @@ def _commit_pending_changes(pending):
     category into fixed-size groups, each its own transaction, is what
     actually keeps every transaction comfortably under the limit regardless
     of how large a category grows.
+
+    Before any of that, _validate_pending_before_commit recalculates every
+    not-already-calculated item as a dry run — see its docstring — so a bad
+    value that would make commit's own recalculation blow up is caught
+    with nothing committed yet, rather than partway through chunking.
 
     Trade-off this accepts: atomicity is now per chunk, not per data type or
     per tick. If one nations chunk commits successfully and a later nations
@@ -457,6 +516,8 @@ def _commit_pending_changes(pending):
     and snapshot_current_map — both must see the POST-commit value, since a
     queued "Tick Session Number" change may have just incremented it."""
     if pending:
+        _validate_pending_before_commit(pending)
+
         by_type = {}
         order = []
         for item in pending:

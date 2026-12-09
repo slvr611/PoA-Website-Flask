@@ -824,6 +824,77 @@ class TestCommitPendingChangesPartialFailure:
         assert final_nation["money"] == 105
 
 
+class TestValidatePendingBeforeCommit:
+    """Regression tests for the 2026-12 incident: a bad value in a queued
+    item (a character's ruling_nation_org somehow holding the literal
+    string "None") crashed partway through _commit_pending_changes'
+    chunk-commit loop, after 23 chunks had already landed — forcing a full
+    database restore from the pre-tick backup since there was no clean way
+    back. _validate_pending_before_commit now recalculates every
+    not-already-calculated item up front so this kind of failure happens
+    with zero chunks committed instead."""
+
+    def test_bad_value_fails_before_any_chunk_is_committed(self, mock_mongo, fake_category_data):
+        mock_mongo.db.global_modifiers.insert_one({"name": "global_modifiers", "session_counter": 1})
+        pending = [{
+            "data_type": "characters", "item_id": ObjectId(), "change_type": "Update",
+            "before_data": {}, "after_data": {"name": "Testlord"}, "reason": "Tick Update for Testlord",
+            "already_calculated": False,
+        }]
+
+        with patch.object(th, "mongo", mock_mongo), \
+             patch("helpers.change_helpers._calculate_and_attach_fields", side_effect=ValueError("boom")), \
+             patch.object(th, "_commit_chunk_with_retry") as commit_spy:
+            try:
+                th._commit_pending_changes(pending)
+                assert False, "expected TickValidationError"
+            except th.TickValidationError as e:
+                assert e.data_type == "characters"
+                assert "boom" in str(e.original)
+            except th.TickPartialCommitError:
+                assert False, "a validation failure must never be a TickPartialCommitError"
+
+        commit_spy.assert_not_called()
+
+    def test_already_calculated_items_are_not_revalidated(self, mock_mongo, fake_category_data):
+        mock_mongo.db.global_modifiers.insert_one({"name": "global_modifiers", "session_counter": 1})
+        pending = [{
+            "data_type": "nations", "item_id": ObjectId(), "change_type": "Update",
+            "before_data": {}, "after_data": {}, "reason": "Tick Update for Test Nation",
+            "already_calculated": True,
+        }]
+
+        with patch.object(th, "mongo", mock_mongo), \
+             patch("helpers.change_helpers._calculate_and_attach_fields") as calc_spy, \
+             patch.object(th, "_commit_chunk_with_retry") as commit_spy:
+            th._commit_pending_changes(pending)
+
+        calc_spy.assert_not_called()
+        commit_spy.assert_called_once()
+
+    def test_validation_does_not_mutate_the_items_it_checks(self, mock_mongo, fake_category_data):
+        """Validation runs on a deepcopy — the real commit must still see
+        the original, untouched after_data."""
+        mock_mongo.db.global_modifiers.insert_one({"name": "global_modifiers", "session_counter": 1})
+        after_data = {"name": "Testlord"}
+        pending = [{
+            "data_type": "characters", "item_id": ObjectId(), "change_type": "Update",
+            "before_data": {}, "after_data": after_data, "reason": "Tick Update for Testlord",
+            "already_calculated": False,
+        }]
+
+        def _mutate_and_return(dt, target):
+            target["mutated"] = True
+            return target
+
+        with patch.object(th, "mongo", mock_mongo), \
+             patch("helpers.change_helpers._calculate_and_attach_fields", side_effect=_mutate_and_return), \
+             patch.object(th, "_commit_chunk_with_retry"):
+            th._commit_pending_changes(pending)
+
+        assert "mutated" not in after_data
+
+
 class TestRunTickGuardedReportsPartialFailureAccurately:
     def test_partial_commit_error_produces_a_partial_failure_message(self, mock_mongo):
         summaries = {}

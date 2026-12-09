@@ -4071,7 +4071,14 @@ def _memo_linked_find(link_cache, collection, query):
 
 def _memo_linked_find_one(link_cache, collection, object_id):
     """Same memoization as _memo_linked_find, for the find_one({"_id": ...})
-    lookups in the same two functions."""
+    lookups in the same two functions.
+
+    object_id may be a sentinel string like "None" or "Unknown" (used in
+    several schemas for an unset link) rather than an actual ObjectId
+    string, so invalid ids are treated as "nothing linked" instead of
+    raising."""
+    if not ObjectId.is_valid(object_id):
+        return None
     if link_cache is None:
         return mongo.db[collection].find_one({"_id": ObjectId(object_id)})
     key = ("find_one", collection, str(object_id))
