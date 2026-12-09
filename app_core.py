@@ -453,6 +453,11 @@ def upload_bytes_to_s3(file_bytes, s3_key, content_type="image/jpeg"):
         return False, f"S3 upload failed: {str(e)}"
 
 
+# Module-level so tests can shrink it instead of waiting out the real
+# ceiling -- see upload_to_s3's own comment for why this exists.
+_S3_UPLOAD_TIMEOUT_SECONDS = 3000
+
+
 def upload_to_s3(file_path, s3_key):
     """Upload a file to S3 bucket"""
     try:
@@ -487,9 +492,34 @@ def upload_to_s3(file_path, s3_key):
             )
         )
 
-        # Upload file
-        s3_client.upload_file(file_path, s3_bucket, s3_key)
-        
+        # Upload file. Run it in its own thread with a hard wall-clock
+        # ceiling well above boto3's own worst-case retry budget (8
+        # attempts * (30s connect + 300s read) ~= 44 minutes) -- a
+        # 2026-12-09 incident found a tick stuck for 10+ hours inside this
+        # exact call despite those bounds (almost certainly a stuck worker
+        # thread/future inside upload_file's multipart TransferManager,
+        # never a plain socket read that connect_timeout/read_timeout
+        # would have caught). future.result(timeout=...) gives up on the
+        # outer call regardless of what the inner thread is doing, so a
+        # call that's genuinely stuck forever fails cleanly instead of
+        # pinning the tick's background thread -- and the
+        # tick_status.running lock it holds, blocking every future tick --
+        # indefinitely. Deliberately NOT a `with ThreadPoolExecutor(...)`
+        # block: that would wait for the stuck worker to finish on exit,
+        # defeating the whole point. shutdown(wait=False) lets this
+        # function return immediately; the one leaked worker thread (if
+        # truly stuck) is harmless and goes away on the next dyno restart.
+        from concurrent.futures import ThreadPoolExecutor
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(s3_client.upload_file, file_path, s3_bucket, s3_key)
+            try:
+                future.result(timeout=_S3_UPLOAD_TIMEOUT_SECONDS)
+            except TimeoutError:
+                raise TimeoutError(f"S3 upload of {s3_key} did not finish within {_S3_UPLOAD_TIMEOUT_SECONDS} seconds")
+        finally:
+            executor.shutdown(wait=False)
+
         print(f"S3 upload success: {s3_bucket}/{s3_key}")
         return True, f"File uploaded to S3: {s3_bucket}/{s3_key}"
     except Exception as e:
@@ -938,9 +968,39 @@ def restore_mongodb(backup_path=None, backup_date=None, s3_key=None, s3_bucket=N
 
                     print(f"  Restoring {collection_name}...")
                     count = 0
+                    failed = 0
                     batch = []
                     # Larger batches for large collections to reduce network round-trips.
                     batch_size = 500 if collection_name in _SHALLOW_ONLY_COLLECTIONS else 200
+
+                    # insert_many(..., ordered=False) still RAISES a
+                    # BulkWriteError for a batch that has even one bad
+                    # document (duplicate key, schema validation, ...) —
+                    # ordered=False only controls whether Mongo keeps
+                    # inserting the REST of that one batch after a failure,
+                    # not whether pymongo raises afterward. Before this fix,
+                    # that exception was only caught at the PER-COLLECTION
+                    # level (the `except Exception as collection_err`
+                    # below), which aborted the rest of this collection's
+                    # restore entirely — every document still left in the
+                    # zip member after the failing batch was silently never
+                    # even attempted. The only trace was a buried
+                    # "(FAILED: ...)" in a log line that scrolls out of
+                    # Heroku's log buffer within a couple of hours (see a
+                    # 2026-12 incident: ~500 hex_map_tiles documents,
+                    # clustered wherever they fell after the failure point
+                    # in the dump file, went missing after a restore with
+                    # no indication beyond that log line, which nobody was
+                    # watching for live). Catching per-batch instead means
+                    # one bad batch is skipped and reported, and every
+                    # other batch in the collection still restores.
+                    def _insert_batch(items, label):
+                        nonlocal failed
+                        try:
+                            db[collection_name].insert_many(items, ordered=False)
+                        except Exception as batch_err:
+                            failed += len(items)
+                            print(f"  RESTORE BATCH ERROR in {collection_name} ({label}): {batch_err}")
 
                     with zip_ref.open(member_path) as zip_entry:
                         try:
@@ -949,7 +1009,7 @@ def restore_mongodb(backup_path=None, backup_date=None, s3_key=None, s3_bucket=N
                                 batch.append(doc)
                                 count += 1
                                 if len(batch) >= batch_size:
-                                    db[collection_name].insert_many(batch, ordered=False)
+                                    _insert_batch(batch, f"docs {count - len(batch) + 1}-{count}")
                                     batch.clear()
                                 if count % 2000 == 0:
                                     print(f"  RESTORE {collection_name}: {count} documents so far...")
@@ -957,10 +1017,11 @@ def restore_mongodb(backup_path=None, backup_date=None, s3_key=None, s3_bucket=N
                             print(f"  RESTORE parse error in {collection_name} at doc {count}: {parse_err}")
 
                         if batch:
-                            db[collection_name].insert_many(batch, ordered=False)
+                            _insert_batch(batch, f"final {len(batch)} docs")
 
-                    print(f"  RESTORE {collection_name}: {count} documents")
-                    results.append(f"{collection_name}({count})")
+                    restored = count - failed
+                    print(f"  RESTORE {collection_name}: {restored}/{count} documents" + (f" ({failed} failed)" if failed else ""))
+                    results.append(f"{collection_name}({restored}/{count})" if failed else f"{collection_name}({count})")
 
                 except Exception as collection_err:
                     print(f"  RESTORE ERROR {collection_name}: {collection_err}")
