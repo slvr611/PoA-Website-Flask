@@ -718,9 +718,14 @@ def tick(form_data):
             lambda: list(character_db.find().sort("name", ASCENDING)),
             description="fetch all characters",
         )
+        _log_tick_step("Recalculating Characters")
         new_characters = []
-        for character in old_characters:
+        for _ci, character in enumerate(old_characters):
             if character:
+                _log_tick_item_progress(
+                    _ci + 1, len(old_characters), character.get("name", "?"),
+                    force=(_ci == 0 or _ci == len(old_characters) - 1),
+                )
                 character.update(calculate_all_fields(character, character_schema, "character"))
                 new_characters.append(deepcopy(character))
 
@@ -758,9 +763,14 @@ def tick(form_data):
             lambda: list(artifact_db.find().sort("name", ASCENDING)),
             description="fetch all artifacts",
         )
+        _log_tick_step("Recalculating Artifacts")
         new_artifacts = []
-        for artifact in old_artifacts:
+        for _ai, artifact in enumerate(old_artifacts):
             if artifact:
+                _log_tick_item_progress(
+                    _ai + 1, len(old_artifacts), artifact.get("name", "?"),
+                    force=(_ai == 0 or _ai == len(old_artifacts) - 1),
+                )
                 artifact.update(calculate_all_fields(artifact, artifact_schema, "artifact"))
                 new_artifacts.append(deepcopy(artifact))
         
@@ -799,9 +809,14 @@ def tick(form_data):
             lambda: list(merchant_db.find().sort("name", ASCENDING)),
             description="fetch all merchants",
         )
+        _log_tick_step("Recalculating Merchants")
         new_merchants = []
-        for merchant in old_merchants:
+        for _mi, merchant in enumerate(old_merchants):
             if merchant:
+                _log_tick_item_progress(
+                    _mi + 1, len(old_merchants), merchant.get("name", "?"),
+                    force=(_mi == 0 or _mi == len(old_merchants) - 1),
+                )
                 merchant.update(calculate_all_fields(merchant, merchant_schema, "merchant"))
                 new_merchants.append(deepcopy(merchant))
         
@@ -837,9 +852,14 @@ def tick(form_data):
             lambda: list(mercenary_db.find().sort("name", ASCENDING)),
             description="fetch all mercenaries",
         )
+        _log_tick_step("Recalculating Mercenaries")
         new_mercenaries = []
-        for mercenary in old_mercenaries:
+        for _mi, mercenary in enumerate(old_mercenaries):
             if mercenary:
+                _log_tick_item_progress(
+                    _mi + 1, len(old_mercenaries), mercenary.get("name", "?"),
+                    force=(_mi == 0 or _mi == len(old_mercenaries) - 1),
+                )
                 mercenary.update(calculate_all_fields(mercenary, mercenary_schema, "mercenary"))
                 new_mercenaries.append(deepcopy(mercenary))
         
@@ -875,9 +895,14 @@ def tick(form_data):
             lambda: list(faction_db.find().sort("name", ASCENDING)),
             description="fetch all factions",
         )
+        _log_tick_step("Recalculating Factions")
         new_factions = []
-        for faction in old_factions:
+        for _fi, faction in enumerate(old_factions):
             if faction:
+                _log_tick_item_progress(
+                    _fi + 1, len(old_factions), faction.get("name", "?"),
+                    force=(_fi == 0 or _fi == len(old_factions) - 1),
+                )
                 faction.update(calculate_all_fields(faction, faction_schema, "faction"))
                 new_factions.append(deepcopy(faction))
 
@@ -916,6 +941,7 @@ def tick(form_data):
             lambda: list(region_db.find().sort("name", ASCENDING)),
             description="fetch all regions",
         )
+        _log_tick_step("Recalculating Regions")
         new_regions = [deepcopy(region) for region in old_regions]
 
         for tick_function_label, tick_function in REGION_TICK_FUNCTIONS.items():
@@ -940,9 +966,14 @@ def tick(form_data):
             lambda: list(market_db.find().sort("name", ASCENDING)),
             description="fetch all markets",
         )
+        _log_tick_step("Recalculating Markets")
         new_markets = []
-        for market in old_markets:
+        for _ki, market in enumerate(old_markets):
             if market:
+                _log_tick_item_progress(
+                    _ki + 1, len(old_markets), market.get("name", "?"),
+                    force=(_ki == 0 or _ki == len(old_markets) - 1),
+                )
                 market.update(calculate_all_fields(market, market_schema, "market"))
                 new_markets.append(deepcopy(market))
 
@@ -971,9 +1002,14 @@ def tick(form_data):
             lambda: list(nation_db.find().sort("name", ASCENDING)),
             description="fetch all nations",
         )
+        _log_tick_step("Recalculating Nations")
         new_nations = []
-        for nation in old_nations:
+        for _ni, nation in enumerate(old_nations):
             if nation:
+                _log_tick_item_progress(
+                    _ni + 1, len(old_nations), nation.get("name", "?"),
+                    force=(_ni == 0 or _ni == len(old_nations) - 1),
+                )
                 nation.update(calculate_all_fields(nation, nation_schema, "nation"))
                 new_nations.append(deepcopy(nation))
 
@@ -5270,9 +5306,14 @@ def era_tick(form_data):
             lambda: list(nation_db.find().sort("name", ASCENDING)),
             description="fetch all nations",
         )
+        _log_tick_step("Recalculating Nations")
         new_nations = []
-        for nation in old_nations:
+        for _ni, nation in enumerate(old_nations):
             if nation:
+                _log_tick_item_progress(
+                    _ni + 1, len(old_nations), nation.get("name", "?"),
+                    force=(_ni == 0 or _ni == len(old_nations) - 1),
+                )
                 nation.update(calculate_all_fields(nation, nation_schema, "nation"))
                 new_nations.append(deepcopy(nation))
 
@@ -5307,9 +5348,14 @@ def era_tick(form_data):
             lambda: list(character_db.find().sort("name", ASCENDING)),
             description="fetch all characters",
         )
+        _log_tick_step("Recalculating Characters")
         new_characters = []
-        for character in old_characters:
+        for _ci, character in enumerate(old_characters):
             if character:
+                _log_tick_item_progress(
+                    _ci + 1, len(old_characters), character.get("name", "?"),
+                    force=(_ci == 0 or _ci == len(old_characters) - 1),
+                )
                 character.update(calculate_all_fields(character, character_schema, "character"))
                 new_characters.append(deepcopy(character))
 

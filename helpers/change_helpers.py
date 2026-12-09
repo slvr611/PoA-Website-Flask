@@ -285,6 +285,34 @@ def _update_tech_costs(nation):
         tech_data["cost"] = max(base_cost + cost_modifier + cat_modifier, min_cost)
 
 
+def _log_nation_recalculation_timing(nation, total_ms, instrumentation):
+    """Print a one-line timing breakdown for a nation's recalculation to
+    stdout — captured by Heroku's Logplex into `heroku logs`, since that's
+    the only way to see real production timings (which nation, which
+    phase, how long) instead of guessing from a local copy of the data.
+    Added 2026-12-08: several rounds of code-level fixes (caching the
+    full-map tile fetch, deduplicating external-requirement reads, ...)
+    still left some recalculations slow on the live site, and without a
+    specific nation/phase breakdown from production itself, further
+    investigation would just be guessing again. Grep `heroku logs` for
+    "RECALC_TIMING" to pull these out.
+
+    Fires on every recalculation that goes through _calculate_and_attach_
+    fields — change approval/reversion, the admin "recalculate" button,
+    and the bulk "recalculate all nations" tool — NOT during the session
+    tick, which calls calculate_all_fields directly and already has its
+    own step-level heartbeat logging (see tick_helpers.py's _log_tick_step)
+    rather than needing a line per nation."""
+    top_phases = sorted(instrumentation.items(), key=lambda kv: -kv[1])[:6]
+    phase_str = ", ".join(f"{name}={ms:.0f}ms" for name, ms in top_phases)
+    context = "request" if has_request_context() else "background"
+    print(
+        f"RECALC_TIMING nation={nation.get('name', '?')!r} "
+        f"id={nation.get('_id', '?')} total_ms={total_ms:.0f} "
+        f"context={context} top_phases=[{phase_str}]"
+    )
+
+
 def _calculate_and_attach_fields(data_type, target):
     schema = category_data[data_type]["schema"]
     target_data_type = category_data[data_type]["singularName"].lower()
@@ -292,12 +320,16 @@ def _calculate_and_attach_fields(data_type, target):
     if data_type == "nations":
         _ensure_starting_techs(target)
         purge_invalid_district_jobs(target, json_data.get("jobs", {}))
+        _recalc_instrumentation = {}
+        _recalc_start = perf_counter()
         calculated_fields, breakdowns = calculate_all_fields(
             target,
             schema,
             target_data_type,
             return_breakdowns=True,
+            instrumentation=_recalc_instrumentation,
         )
+        _log_nation_recalculation_timing(target, (perf_counter() - _recalc_start) * 1000, _recalc_instrumentation)
         target.update(calculated_fields)
         target["breakdowns"] = breakdowns
         _update_tech_costs(target)

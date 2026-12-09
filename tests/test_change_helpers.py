@@ -3419,3 +3419,86 @@ class TestApproveChangeAs:
             approved, error = ch.approve_change_as(change_id, approver)
         assert approved is False
         assert error == "tick_locked"
+
+
+class TestLogNationRecalculationTiming:
+    """2026-12-08: recalculating a nation was still slow on the live site
+    after several rounds of code-level fixes, with no way to see which
+    specific nation/phase was slow in production rather than against a
+    local copy of the data. _log_nation_recalculation_timing prints one
+    line per recalculation (grep `heroku logs` for "RECALC_TIMING")."""
+
+    def test_prints_nation_total_and_phases_sorted_slowest_first(self, capsys):
+        nation = {"name": "Khanya", "_id": "abc123"}
+        instrumentation = {"slow_phase_ms": 100.4, "fast_phase_ms": 2.1, "medium_phase_ms": 40.0}
+
+        ch._log_nation_recalculation_timing(nation, 142.5, instrumentation)
+
+        out = capsys.readouterr().out
+        assert "RECALC_TIMING" in out
+        assert "nation='Khanya'" in out
+        assert "id=abc123" in out
+        assert "total_ms=142" in out
+        assert out.index("slow_phase_ms") < out.index("medium_phase_ms") < out.index("fast_phase_ms"), (
+            "phases must be listed slowest-first so the dominant cost is easy to spot in logs"
+        )
+
+    def test_limits_to_the_six_slowest_phases(self, capsys):
+        nation = {"name": "Many Phases"}
+        instrumentation = {f"phase_{i}_ms": float(i) for i in range(10)}
+
+        ch._log_nation_recalculation_timing(nation, 50.0, instrumentation)
+
+        out = capsys.readouterr().out
+        for i in range(4, 10):
+            assert f"phase_{i}_ms" in out
+        for i in range(0, 4):
+            assert f"phase_{i}_ms" not in out, "only the top 6 phases should be logged, not every one"
+
+    def test_reports_background_context_outside_a_request(self, capsys):
+        ch._log_nation_recalculation_timing({"name": "Test Nation"}, 10.0, {})
+        out = capsys.readouterr().out
+        assert "context=background" in out
+
+    def test_reports_request_context_inside_a_request(self, capsys, flask_app):
+        with flask_app.test_request_context("/"):
+            ch._log_nation_recalculation_timing({"name": "Test Nation"}, 10.0, {})
+        out = capsys.readouterr().out
+        assert "context=request" in out
+
+
+class TestCalculateAndAttachFieldsLogsNationRecalcTiming:
+    def test_logs_once_with_real_instrumentation_from_calculate_all_fields(self, capsys):
+        """Integration check that _calculate_and_attach_fields actually
+        wires instrumentation through to calculate_all_fields and logs
+        the real result, not just that the logging helper itself works in
+        isolation."""
+        def _fake_calculate_all_fields(target, schema, target_data_type, return_breakdowns=False, instrumentation=None):
+            if instrumentation is not None:
+                instrumentation["fake_phase_ms"] = 5.0
+            return ({"name": target.get("name")}, {}) if return_breakdowns else {"name": target.get("name")}
+
+        target = {"name": "Khanya", "_id": "abc", "districts": []}
+        with patch.object(ch, "calculate_all_fields", side_effect=_fake_calculate_all_fields), \
+             patch.object(ch, "category_data", {"nations": {"schema": {"properties": {}}, "singularName": "Nation"}}), \
+             patch.object(ch, "_ensure_starting_techs", lambda t: None), \
+             patch.object(ch, "purge_invalid_district_jobs", lambda t, j: None), \
+             patch.object(ch, "_update_tech_costs", lambda t: None), \
+             patch("calculations.visibility.collect_visibility_modifiers", return_value={}):
+            ch._calculate_and_attach_fields("nations", target)
+
+        out = capsys.readouterr().out
+        assert "RECALC_TIMING nation='Khanya'" in out
+        assert "fake_phase_ms" in out
+
+    def test_does_not_log_for_non_nation_data_types(self, capsys):
+        """Merchants/mercenaries/etc. don't hit the admin-range/external-
+        requirements hotspots this is meant to diagnose — no need to log
+        them."""
+        with patch.object(ch, "calculate_all_fields", return_value={"name": "Some Merchant"}), \
+             patch.object(ch, "category_data", {"merchants": {"schema": {"properties": {}}, "singularName": "Merchant"}}), \
+             patch("calculations.visibility.collect_visibility_modifiers", return_value={}):
+            ch._calculate_and_attach_fields("merchants", {"name": "Some Merchant", "_id": "m1"})
+
+        out = capsys.readouterr().out
+        assert "RECALC_TIMING" not in out

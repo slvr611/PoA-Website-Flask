@@ -13,7 +13,10 @@ indefinitely and is queryable at any time, hung tick or not.
 from unittest.mock import patch
 import datetime
 
+from bson import ObjectId
+
 import helpers.tick_helpers as th
+from app_core import category_data
 
 
 def _status(mock_mongo):
@@ -262,3 +265,75 @@ class TestTickHeartbeatStartClearsItemProgress:
         doc = _status(mock_mongo)
         assert doc["current_item_index"] is None
         assert doc["current_item_label"] is None
+
+
+# ---------------------------------------------------------------------------
+# Per-category recalculation heartbeat (the pre-dispatch "fetch all + run
+# calculate_all_fields on each one" loop every category runs before its own
+# tick-function dispatch loop starts — see tick()'s collect_*_data blocks).
+#
+# Context: a real production tick (2026-12-08) sat at tick_status.current_step
+# == "(starting)" for over 10 hours with zero further heartbeat writes,
+# because this recalculation phase had no logging of its own at all —
+# _log_tick_step only ever fired once a category's dispatch loop began, and
+# a stall anywhere in the recalculation phase (which, for 749 characters or
+# 227 nations each going through the full calculate_all_fields pipeline,
+# can legitimately take a long time) was therefore completely invisible.
+# These tests run the real tick() end to end (mongomock-backed) and spy on
+# calculate_all_fields to snapshot tick_status mid-recalculation, proving
+# the new heartbeat is actually wired in rather than just existing as dead
+# code.
+# ---------------------------------------------------------------------------
+
+class TestTickLogsRecalculationProgressPerCategory:
+    def test_recalculating_nations_step_and_item_progress_are_logged(self, test_db, monkeypatch):
+        monkeypatch.setitem(category_data["nations"], "database", test_db["nations"])
+
+        nation_id = ObjectId()
+        test_db["nations"].insert_one({"_id": nation_id, "name": "Testland", "temperament": "AI"})
+
+        captured = {}
+        real_calculate_all_fields = th.calculate_all_fields
+
+        def _spy_calc(target, schema, target_type, *args, **kwargs):
+            if target_type == "nation" and "mid_run_status" not in captured:
+                captured["mid_run_status"] = dict(test_db.tick_status.find_one({"_id": "current"}))
+            return real_calculate_all_fields(target, schema, target_type, *args, **kwargs)
+
+        with patch.object(th, "mongo") as fake_mongo, \
+             patch.object(th, "calculate_all_fields", side_effect=_spy_calc), \
+             patch.object(th, "NATION_TICK_FUNCTIONS", {"Nation Stability Tick": lambda old, new, schema, **kw: ""}):
+            fake_mongo.db = test_db
+            th.tick({"run_Nation Stability Tick": "on"})
+
+        status = captured["mid_run_status"]
+        assert status["current_step"] == "Recalculating Nations"
+        assert status["current_item_index"] == 1
+        assert status["current_item_total"] == 1
+        assert status["current_item_label"] == "Testland"
+
+    def test_recalculating_characters_step_and_item_progress_are_logged(self, test_db, monkeypatch):
+        monkeypatch.setitem(category_data["characters"], "database", test_db["characters"])
+
+        char_id = ObjectId()
+        test_db["characters"].insert_one({"_id": char_id, "name": "Testlord"})
+
+        captured = {}
+        real_calculate_all_fields = th.calculate_all_fields
+
+        def _spy_calc(target, schema, target_type, *args, **kwargs):
+            if target_type == "character" and "mid_run_status" not in captured:
+                captured["mid_run_status"] = dict(test_db.tick_status.find_one({"_id": "current"}))
+            return real_calculate_all_fields(target, schema, target_type, *args, **kwargs)
+
+        with patch.object(th, "mongo") as fake_mongo, \
+             patch.object(th, "calculate_all_fields", side_effect=_spy_calc), \
+             patch.object(th, "CHARACTER_TICK_FUNCTIONS", {"Character Modifier Decay Tick": lambda old, new, schema, **kw: ""}):
+            fake_mongo.db = test_db
+            th.tick({"run_Character Modifier Decay Tick": "on"})
+
+        status = captured["mid_run_status"]
+        assert status["current_step"] == "Recalculating Characters"
+        assert status["current_item_index"] == 1
+        assert status["current_item_total"] == 1
+        assert status["current_item_label"] == "Testlord"
