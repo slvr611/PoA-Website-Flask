@@ -171,3 +171,79 @@ class TestNationPassiveExpansionTickDefersTileWrites:
         own dispatch loop silently drops back to the old immediate-write
         behavior regardless of what the function itself supports."""
         assert th.nation_passive_expansion_tick in th._TILE_PENDING_AWARE_TICK_FUNCTIONS
+
+
+class TestNationPassiveExpansionTickSharedWorldTiles:
+    """Regression tests for a 2026-12 OOM incident: this function used to
+    call get_all_tiles() itself on every nation whose expansion roll
+    succeeded, each call deep-copying the entire map. With ~225 nations in
+    play that could deep-copy the whole map dozens of times within one tick
+    step, which is believed to have crashed (Heroku R14/R15) the production
+    dyno mid-"Nation Passive Expansion Tick", losing the tick in progress.
+    tick() now fetches the map once per step and threads it through via the
+    world_tiles parameter instead."""
+
+    def test_passing_world_tiles_skips_get_all_tiles(self, test_db):
+        owned_id, unowned_id = _insert_tiles(test_db)
+        old_nation = _make_nation()
+        new_nation = dict(old_nation)
+        world_tiles = [
+            {"q": 0, "r": 0, "terrain": "plains", "owner": "Test Nation"},
+            {"q": 1, "r": 0, "terrain": "forest", "owner": None},
+        ]
+
+        with patch.object(th, "mongo", MagicMock(db=test_db)), \
+             patch.object(hmh, "mongo", MagicMock(db=test_db)), \
+             patch.object(hmh, "select_passive_expansion_tiles", return_value=[(1, 0)]), \
+             patch.object(hmh, "get_all_tiles", wraps=hmh.get_all_tiles) as get_all_tiles_spy:
+            th.nation_passive_expansion_tick(old_nation, new_nation, {}, world_tiles=world_tiles)
+
+        get_all_tiles_spy.assert_not_called()
+
+    def test_claim_mutates_the_shared_list_in_place(self, test_db):
+        """So a second nation dispatched later in the same tick step, given
+        the same world_tiles list, sees this nation's claim and won't also
+        try to claim it."""
+        _insert_tiles(test_db)
+        old_nation = _make_nation()
+        new_nation = dict(old_nation)
+        world_tiles = [
+            {"q": 0, "r": 0, "terrain": "plains", "owner": "Test Nation"},
+            {"q": 1, "r": 0, "terrain": "forest", "owner": None},
+        ]
+
+        with patch.object(th, "mongo", MagicMock(db=test_db)), \
+             patch.object(hmh, "mongo", MagicMock(db=test_db)), \
+             patch.object(hmh, "select_passive_expansion_tiles", return_value=[(1, 0)]):
+            th.nation_passive_expansion_tick(old_nation, new_nation, {}, world_tiles=world_tiles)
+
+        claimed_tile = next(t for t in world_tiles if (t["q"], t["r"]) == (1, 0))
+        assert claimed_tile["owner"] == "Test Nation"
+
+    def test_registered_as_world_tiles_aware(self):
+        assert th.nation_passive_expansion_tick in th._WORLD_TILES_AWARE_TICK_FUNCTIONS
+
+    def test_dispatch_forwards_world_tiles_only_to_registered_functions(self):
+        """Every other tick function's call signature must stay completely
+        unaffected by this new parameter."""
+        world_tiles = [{"q": 0, "r": 0}]
+        captured = {}
+
+        def fake_nation_tick(old_nation, new_nation, schema, world_tiles=None):
+            captured["world_tiles"] = world_tiles
+            return ""
+
+        th._WORLD_TILES_AWARE_TICK_FUNCTIONS.add(fake_nation_tick)
+        try:
+            th._dispatch(fake_nation_tick, [], {}, {}, {}, world_tiles=world_tiles)
+        finally:
+            th._WORLD_TILES_AWARE_TICK_FUNCTIONS.discard(fake_nation_tick)
+
+        assert captured["world_tiles"] is world_tiles
+
+        def fake_unaware_tick(old_nation, new_nation, schema):
+            return ""
+
+        # Must not raise despite world_tiles being passed to _dispatch --
+        # an unregistered function's signature is untouched.
+        th._dispatch(fake_unaware_tick, [], {}, {}, {}, world_tiles=world_tiles)

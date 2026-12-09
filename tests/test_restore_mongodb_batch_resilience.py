@@ -122,3 +122,41 @@ class TestRestoreMongodbSkipsOnlyTheFailingBatch:
         assert success is True, message
         assert len(fake_db.collections["nations"].docs) == 5
         assert "nations(5)" in message
+
+
+class TestRestoreMongodbSkipsTickStatus:
+    def test_tick_status_is_left_untouched(self):
+        # A restore should never wipe the live tick_status heartbeat -- the
+        # backup's copy may have been taken mid-tick, and overwriting the
+        # live doc with it would leave the UI claiming a tick is running
+        # forever, with nothing left to ever clear that flag.
+        docs = [{"_id": str(ObjectId()), "q": i} for i in range(3)]
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            zip_path = os.path.join(tmp_dir, "backup.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("testdb/nations.json", json.dumps(docs))
+                zf.writestr(
+                    "testdb/tick_status.json",
+                    json.dumps([{"_id": "current", "running": True, "current_step": "Stale backup step"}]),
+                )
+
+            fake_db = FakeDB()
+            live_tick_status = FakeCollection()
+            live_tick_status.docs = [{"_id": "current", "running": False, "last_result": "success"}]
+            fake_db.collections["tick_status"] = live_tick_status
+
+            with patch.dict(os.environ, {"MONGO_URI": "mongodb://localhost/testdb"}), \
+                 patch("pymongo.MongoClient", return_value=FakeClient(fake_db)):
+                success, message = app_core.restore_mongodb(backup_path=zip_path)
+        finally:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        assert success is True, message
+        assert live_tick_status.dropped is False
+        assert live_tick_status.insert_calls == []
+        assert live_tick_status.docs == [{"_id": "current", "running": False, "last_result": "success"}]
+        assert "tick_status(skipped)" in message
+        # Other collections in the same backup still restore normally.
+        assert len(fake_db.collections["nations"].docs) == 3

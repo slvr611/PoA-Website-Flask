@@ -945,6 +945,13 @@ def restore_mongodb(backup_path=None, backup_date=None, s3_key=None, s3_bucket=N
             "map_tiles": "hex_map_tiles",
         }
 
+        # tick_status is a live heartbeat, not game data — restoring it from
+        # an old backup can leave it saying a tick is "running" forever (the
+        # backup may have been taken mid-tick, and nothing will ever clear a
+        # flag that was never actually set by a live tick). Leave whatever
+        # is currently in the database alone instead of overwriting it.
+        _SKIP_RESTORE_COLLECTIONS = {"tick_status"}
+
         # Stream directly from the zip — no disk extraction, avoiding ephemeral storage exhaustion.
         results = []
         with zipfile.ZipFile(backup_path, 'r') as zip_ref:
@@ -957,6 +964,12 @@ def restore_mongodb(backup_path=None, backup_date=None, s3_key=None, s3_bucket=N
                 basename = member_path.replace('\\', '/').split('/')[-1]
                 file_collection_name = basename.replace('.json', '')
                 collection_name = COLLECTION_RESTORE_RENAME.get(file_collection_name, file_collection_name)
+
+                if collection_name in _SKIP_RESTORE_COLLECTIONS:
+                    print(f"  Skipping {collection_name} (preserving live value, not restoring from backup)...")
+                    results.append(f"{collection_name}(skipped)")
+                    continue
+
                 converter = restore_top_ids_only if collection_name in _SHALLOW_ONLY_COLLECTIONS else restore_objectids
 
                 try:

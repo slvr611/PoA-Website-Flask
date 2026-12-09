@@ -1137,6 +1137,28 @@ def tick(form_data):
                 world_city_coords = _fetch_world_city_coords() if is_ai_tick else None
                 if is_ai_tick:
                     ai_world_city_coords = world_city_coords
+                # Same one-fetch-per-step idea as world_city_coords above, for
+                # nation_passive_expansion_tick's own full-map read. That
+                # function used to call get_all_tiles() itself once per
+                # nation whose expansion roll succeeded — each call builds an
+                # independent deep copy (via _coerce_tile) of the entire
+                # ~11,500-tile map, so a step where a good fraction of ~225
+                # nations roll a success could deep-copy the whole map dozens
+                # of times in a row. That's the leading suspect for a 2026-12
+                # OOM crash (Heroku R14/R15) that killed the dyno mid-"Nation
+                # Passive Expansion Tick", losing the in-progress tick.
+                # Building the list once here and mutating it in place as
+                # each nation claims tiles (same in-place-update pattern the
+                # function already relied on across a single nation's own
+                # multiple rolls) also means nation B can no longer try to
+                # claim a tile nation A already claimed earlier in this same
+                # tick, since both read from the same shared map.
+                is_passive_expansion_tick = tick_function_label == "Nation Passive Expansion Tick"
+                if is_passive_expansion_tick:
+                    from helpers.hex_map_helpers import get_all_tiles
+                    world_tiles = get_all_tiles()
+                else:
+                    world_tiles = None
                 try:
                     for i in range(len(old_nations)):
                         _log_tick_item_progress(
@@ -1158,6 +1180,7 @@ def tick(form_data):
                             tick_function, pending, old_nations[i], new_nations[i], nation_schema,
                             pending_tiles=pending_tiles, flee_events=flee_events, world_city_coords=world_city_coords,
                             nations_by_id=old_nations_by_id, disease_spread_events=disease_spread_events,
+                            world_tiles=world_tiles,
                         )
                         # Nation Tech Tick returns (full_result, windfall_result) —
                         # see its own docstring. The "X has researched Y" lines are
@@ -3460,7 +3483,7 @@ def nation_enclave_compliance_tick(old_nation, new_nation, schema):
 
 
 
-def nation_passive_expansion_tick(old_nation, new_nation, schema, pending_tiles=None):
+def nation_passive_expansion_tick(old_nation, new_nation, schema, pending_tiles=None, world_tiles=None):
     from helpers.hex_map_helpers import select_passive_expansion_tiles, get_all_tiles, get_tile_ids_by_coords
 
     result = ""
@@ -3478,21 +3501,38 @@ def nation_passive_expansion_tick(old_nation, new_nation, schema, pending_tiles=
 
     nation_name = old_nation.get("name", "Unknown")
 
+    # world_tiles lets tick()'s own dispatch loop fetch the whole map ONCE
+    # per tick-function step (see _WORLD_TILES_AWARE_TICK_FUNCTIONS) instead
+    # of this function calling get_all_tiles() itself on every nation whose
+    # roll succeeds. get_all_tiles() returns a fresh deep copy (via
+    # _coerce_tile) of the entire ~11,500-tile map every call, so with ~225
+    # nations in play, a good fraction of which succeed their roll each
+    # tick, calling it once per nation could deep-copy the whole map dozens
+    # of times in a single step — the leading suspect for a 2026-12 OOM
+    # crash (Heroku R14/R15) that killed the production dyno mid-step,
+    # losing the in-progress tick. Sharing one list across nations (mutated
+    # in place as each nation claims tiles, same as within a single
+    # nation's own multiple rounds below) is also more correct: it stops
+    # two different nations in the same tick from both claiming a tile that
+    # was unowned when each nation's own fresh copy was read.
+    #
+    # Falls back to calling get_all_tiles() directly for any caller that
+    # invokes this function outside tick() (a script, an admin tool, a
+    # test) without threading world_tiles through.
+    if world_tiles is None:
+        world_tiles = get_all_tiles()
+    all_tiles = world_tiles
+
     # Reads through the chunk-backed, process-wide cache (get_all_tiles)
     # instead of a raw hex_map_tiles.find({}) scan — a direct scan measured
     # at ~8.6s on this cluster regardless of projection (aggregate transfer/
     # server processing cost, not round-trip count — see
-    # helpers/hex_map_helpers.py's module comment), and this function runs
-    # once per nation whenever its expansion roll succeeds, so that cost
-    # was paid repeatedly every tick. get_all_tiles() returns independent
-    # copies (via _coerce_tile), so mutating "owner" below across rounds
-    # can never corrupt the shared cache other callers read from.
+    # helpers/hex_map_helpers.py's module comment).
     #
     # The cache deliberately doesn't carry _id (kept out of the chunk
     # mirror), so _id — needed for _queue_tile_write below — is looked up
     # separately via get_tile_ids_by_coords, only for the handful of tiles
     # actually claimed each round, not the whole map.
-    all_tiles = get_all_tiles()
     tile_map = {(t["q"], t["r"]): t for t in all_tiles}
 
     # For each successful roll, select and claim tiles
@@ -5318,13 +5358,23 @@ _NATIONS_BY_ID_AWARE_TICK_FUNCTIONS = {
     nation_concessions_tick,
 }
 
+# Separate registry, same reasoning as _WORLD_CITY_COORDS_AWARE_TICK_FUNCTIONS,
+# for a per-nation tick function that needs to read (and claim against) the
+# whole map's tiles — built once per tick-function step instead of once per
+# nation. See the "Nation Passive Expansion Tick" dispatch above for why a
+# fresh get_all_tiles() call per nation was a real OOM risk.
+_WORLD_TILES_AWARE_TICK_FUNCTIONS = {
+    nation_passive_expansion_tick,
+}
+
 
 def _dispatch(tick_function, pending, *args, pending_tiles=None, flee_events=None,
-               world_city_coords=None, nations_by_id=None, disease_spread_events=None):
+               world_city_coords=None, nations_by_id=None, disease_spread_events=None,
+               world_tiles=None):
     """Call a registered tick function, binding `pending`/`pending_tiles`/
-    `flee_events`/`world_city_coords`/`nations_by_id`/`disease_spread_events`
-    in only if that function is registered for them — every other tick
-    function's call signature is completely unaffected."""
+    `flee_events`/`world_city_coords`/`nations_by_id`/`disease_spread_events`/
+    `world_tiles` in only if that function is registered for them — every
+    other tick function's call signature is completely unaffected."""
     kwargs = {}
     if tick_function in _PENDING_AWARE_TICK_FUNCTIONS:
         kwargs["pending"] = pending
@@ -5338,6 +5388,8 @@ def _dispatch(tick_function, pending, *args, pending_tiles=None, flee_events=Non
         kwargs["nations_by_id"] = nations_by_id
     if tick_function in _DISEASE_SPREAD_EVENT_AWARE_TICK_FUNCTIONS:
         kwargs["disease_spread_events"] = disease_spread_events
+    if tick_function in _WORLD_TILES_AWARE_TICK_FUNCTIONS:
+        kwargs["world_tiles"] = world_tiles
     if kwargs:
         return functools.partial(tick_function, **kwargs)(*args)
     return tick_function(*args)
