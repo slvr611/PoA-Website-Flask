@@ -18,7 +18,7 @@ from calculations.field_calculations import calculate_all_fields, collect_laws, 
 from pymongo import ASCENDING
 from helpers.change_helpers import system_request_change, system_approve_change
 from helpers.archive_helpers import archive_old_changes
-from app_core import mongo, json_data, upload_to_s3, character_stats, with_mongo_retry
+from app_core import mongo, json_data, upload_to_s3, character_stats, with_mongo_retry, _S3_SMALL_FILE_UPLOAD_TIMEOUT_SECONDS
 from flask import flash
 from app_core import backup_mongodb, category_data, temperament_enum, base_temperament_odds, cultural_trait_temperament_modifiers
 from copy import deepcopy
@@ -1792,10 +1792,10 @@ def _save_tick_summary_files(player_tick_summary, full_tick_summary, player_tick
 
     # If S3 is configured, upload the summary
     if os.getenv("S3_BUCKET_NAME"):
-        upload_to_s3(player_summary_path, f"tick_summaries/{player_summary_filename}")
-        upload_to_s3(full_summary_path, f"tick_summaries/{full_summary_filename}")
+        upload_to_s3(player_summary_path, f"tick_summaries/{player_summary_filename}", timeout_seconds=_S3_SMALL_FILE_UPLOAD_TIMEOUT_SECONDS)
+        upload_to_s3(full_summary_path, f"tick_summaries/{full_summary_filename}", timeout_seconds=_S3_SMALL_FILE_UPLOAD_TIMEOUT_SECONDS)
         if sections_path:
-            upload_to_s3(sections_path, f"tick_summaries/{sections_filename}")
+            upload_to_s3(sections_path, f"tick_summaries/{sections_filename}", timeout_seconds=_S3_SMALL_FILE_UPLOAD_TIMEOUT_SECONDS)
 
     return player_summary_path, full_summary_path, sections_path
 

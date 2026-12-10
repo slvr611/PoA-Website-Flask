@@ -453,11 +453,64 @@ class DistrictAdapter:
         try:
             nation = mongo.db.nations.find_one(
                 {"_id": ObjectId(nation_org_id)},
-                {"districts": 1}
+                {"districts": 1, "name": 1, "is_nomadic": 1, "government_type": 1}
             )
         except Exception:
             return []
         if not nation:
+            return []
+
+        # Authoritative district->node lookup, same reasoning as
+        # DistrictAdapter.collect's own _district_node_map (the 'node' field
+        # embedded on a district entry is often empty/stale -- tile data is
+        # correct). Built directly from hex_map_tiles here rather than read
+        # from target["_calc_cache"], since that cache only exists on the
+        # nation object calculate_all_fields itself is computing, not this
+        # separately-fetched nation doc.
+        district_node_map = {}
+        if nation.get("name"):
+            for tile in mongo.db.hex_map_tiles.find(
+                {"owner": nation["name"], "district": {"$exists": True, "$ne": None}},
+                {"node": 1, "district": 1},
+            ):
+                node = tile.get("node") or {}
+                rt = node.get("resource_type") or node.get("value") or node.get("type")
+                if not rt or rt == "resource":
+                    continue
+                dist_ref = tile.get("district")
+                if isinstance(dist_ref, dict):
+                    did = dist_ref.get("id") or dist_ref.get("def_key") or ""
+                    if did:
+                        district_node_map[did] = rt
+
+        # Nomads: a synergy bonus applies territory-wide, same rule as
+        # DistrictAdapter.collect -- see nomad_territory_node_types. No
+        # law_totals available here (this is a standalone minimal nation
+        # fetch, not the nation's own in-progress calculation), so this
+        # falls back to the cached is_nomadic flag / government_type law,
+        # same as that function's non-tick callers.
+        from calculations.field_calculations import nomad_territory_node_types, territory_synergy_applies
+        _territory_node_types = nomad_territory_node_types(nation)
+
+        def synergy_matches(node, requirement):
+            if not node:
+                return False
+            if isinstance(requirement, list):
+                return "any" in requirement or node in requirement
+            return requirement == "any" or node == requirement
+
+        def synergy_bonus_applies(node, requirement):
+            if _territory_node_types is not None:
+                return territory_synergy_applies(requirement, _territory_node_types)
+            return synergy_matches(node, requirement)
+
+        def get_synergies(dd):
+            if "synergies" in dd:
+                return dd["synergies"]
+            req = dd.get("synergy_requirement", "")
+            mods = dd.get("synergy_modifiers", {})
+            if req or mods:
+                return [{"requirement": req, "modifiers": mods, "node_active": dd.get("synergy_node_active", True)}]
             return []
 
         contributions = []
@@ -478,6 +531,26 @@ class DistrictAdapter:
                 if upg:
                     for k, v in _db_dist_mods_to_dict(upg.get("modifiers", []), target_type="character").items():
                         mods[k] = mods.get(k, 0) + v
+
+            # Synergy modifiers -- this is what University's "research node"
+            # synergy (granting stat_cap_bonus_for_weakness, scoped to
+            # nation_ruling_characters) needs to reach the ruling character
+            # at all. Only the list-shaped (DB-driven) modifiers form is
+            # scope-filterable; the legacy flat-dict synergy_modifiers form
+            # carries no scope and -- matching how DistrictAdapter.collect
+            # applies it unfiltered for the nation -- is nation-only, so it's
+            # deliberately skipped here rather than leaked to the character.
+            district_id = district.get("_id", "")
+            district_node = district_node_map.get(district_id) or district.get("node", "")
+            for syn in get_synergies(dd):
+                requirement = syn.get("requirement", "")
+                if not synergy_bonus_applies(district_node, requirement):
+                    continue
+                syn_mods = syn.get("modifiers", {})
+                if not isinstance(syn_mods, list):
+                    continue
+                for k, v in _db_dist_mods_to_dict(syn_mods, target_type="character").items():
+                    mods[k] = mods.get(k, 0) + v
 
             if mods:
                 contributions.append(SourceContribution(label=label, source_type=cls.source_type, modifiers=mods))

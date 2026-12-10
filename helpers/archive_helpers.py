@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 from bson import json_util
-from app_core import mongo, upload_to_s3
+from app_core import mongo, upload_to_s3, _S3_SMALL_FILE_UPLOAD_TIMEOUT_SECONDS
 
 # Number of sessions (ticks) of non-pending changes to retain.
 # Changes approved/denied more than this many sessions ago will be
@@ -142,7 +142,7 @@ def archive_old_changes(current_session):
             f.write(json_util.dumps(docs, indent=2))
 
         s3_key = f"backups/{filename}"
-        success, message = upload_to_s3(tmp_path, s3_key)
+        success, message = upload_to_s3(tmp_path, s3_key, timeout_seconds=_S3_SMALL_FILE_UPLOAD_TIMEOUT_SECONDS)
         os.remove(tmp_path)
 
         if not success:

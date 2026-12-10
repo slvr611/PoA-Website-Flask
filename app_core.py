@@ -454,11 +454,25 @@ def upload_bytes_to_s3(file_bytes, s3_key, content_type="image/jpeg"):
 
 
 # Module-level so tests can shrink it instead of waiting out the real
-# ceiling -- see upload_to_s3's own comment for why this exists.
+# ceiling -- see upload_to_s3's own comment for why this exists. Sized for
+# the full-database backup zip (app_core.backup_database's own upload_to_s3
+# call), which can legitimately be large enough to need boto3's full retry
+# budget.
 _S3_UPLOAD_TIMEOUT_SECONDS = 3000
 
+# A much shorter ceiling for callers uploading one small file (a single
+# archive_old_changes batch -- a few hundred KB at most -- or a tick
+# summary text file), not the multi-collection backup zip. Without this,
+# those callers inherited the same 3000s/50-minute ceiling sized for the
+# big zip, so a genuinely stuck small-file upload (a 2026-12-09 recurrence
+# of exactly this, on an archive batch) still blocked tick_status.running
+# -- and therefore every future tick -- for up to 50 minutes before the
+# watchdog fired, even though a file this size either uploads in seconds or
+# is never going to succeed at all.
+_S3_SMALL_FILE_UPLOAD_TIMEOUT_SECONDS = 120
 
-def upload_to_s3(file_path, s3_key):
+
+def upload_to_s3(file_path, s3_key, timeout_seconds=None):
     """Upload a file to S3 bucket"""
     try:
 
@@ -509,14 +523,15 @@ def upload_to_s3(file_path, s3_key):
         # defeating the whole point. shutdown(wait=False) lets this
         # function return immediately; the one leaked worker thread (if
         # truly stuck) is harmless and goes away on the next dyno restart.
+        effective_timeout = _S3_UPLOAD_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
         from concurrent.futures import ThreadPoolExecutor
         executor = ThreadPoolExecutor(max_workers=1)
         try:
             future = executor.submit(s3_client.upload_file, file_path, s3_bucket, s3_key)
             try:
-                future.result(timeout=_S3_UPLOAD_TIMEOUT_SECONDS)
+                future.result(timeout=effective_timeout)
             except TimeoutError:
-                raise TimeoutError(f"S3 upload of {s3_key} did not finish within {_S3_UPLOAD_TIMEOUT_SECONDS} seconds")
+                raise TimeoutError(f"S3 upload of {s3_key} did not finish within {effective_timeout} seconds")
         finally:
             executor.shutdown(wait=False)
 
